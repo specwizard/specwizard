@@ -166,6 +166,31 @@ CHIMES_DICT = {"elec": 0,
                     "COp": 154,
                     "HOCp": 155,
                     "O2p": 156}
+
+_CHIMES_ELEMENTS = ('He', 'Ne', 'Mg', 'Si', 'Ca', 'Fe', 'H', 'C', 'N', 'O', 'S')
+
+def chimes_atom_count(species, symbol):
+    """
+    Number of atoms of element `symbol` in a CHIMES species name, e.g.
+    ('CIV','C') -> 1, ('H2O','H') -> 2, ('HCOp','O') -> 1, ('Cm','C') -> 1, ('elec','H') -> 0.
+    Atomic ions are the element symbol followed by a Roman numeral ('m' for the negative ion);
+    any other name is read as a molecular formula with an optional trailing 'p' for the charge.
+    """
+    if species == 'elec':
+        return 0
+    atomic = re.match(r'^(' + '|'.join(_CHIMES_ELEMENTS) + r')([IVX]+|m)$', species)
+    if atomic:
+        return int(atomic.group(1) == symbol)
+    formula = species[:-1] if species.endswith('p') else species
+    return sum(int(n) if n else 1 for (sym, n) in re.findall(r'([A-Z][a-z]?)(\d*)', formula) if sym == symbol)
+
+def chimes_element_symbol(ion_key):
+    """Element symbol of a CHIMES atomic-ion key, e.g. 'SiIV' -> 'Si'."""
+    match = re.match(r'^(' + '|'.join(_CHIMES_ELEMENTS) + r')([IVX]+|m)$', ion_key)
+    if match is None:
+        raise ValueError("'{0}' is not a CHIMES atomic ion".format(ion_key))
+    return match.group(1)
+
 class IonTables:
     """
     Reads and interpolates ionization tables for calculating ion fractions.
@@ -297,11 +322,24 @@ class IonTables:
             # Final table ordering matches ploeckinger interpolation usage: (z, T, Z, nH).
             LogAbundance = np.empty((len(z), len(LogT), len(LogZ), len(LognH)))
 
+            # CHIMES stores abundances relative to hydrogen, n_species/n_H. SpecWizard needs the fraction of the
+            # element, n_ion/n_element (Eq. 2), so we divide by the total abundance of the element, summed over
+            # all CHIMES species and weighted by the number of atoms of the element in each species. If a table
+            # already stores fractions of the element, this sum is 1 and the values are unchanged.
+            symbol  = chimes_element_symbol(ion_key)
+            weights = np.zeros(max(CHIMES_DICT.values()) + 1)
+            for species, index in CHIMES_DICT.items():
+                weights[index] = chimes_atom_count(species, symbol)
+
             for i, (_, filepath) in enumerate(redshift_files):
                 hf = h5py.File(filepath, "r")
                 # File layout is (T, nH, Z, species). Move to match (T, Z, nH).
-                LogAbundance[i] = np.transpose(hf["Abundances"][:, :, :, element_index], (0, 2, 1))
+                log_all     = hf["Abundances"][...]
                 hf.close()
+                nspecies    = log_all.shape[-1]
+                element_tot = np.sum(10.**log_all * weights[:nspecies], axis=-1)
+                log_ion     = log_all[..., element_index] - np.log10(np.maximum(element_tot, 1e-300))
+                LogAbundance[i] = np.transpose(log_ion, (0, 2, 1))
             
             return ((z, LogT, LognH, LogZ), LogAbundance)
         
@@ -376,9 +414,7 @@ class IonTables:
         Returns:
             np.ndarray: Array with values limited to the specified range.
         """
-        values[values<min_val] = min_val
-        values[values>max_val] = max_val
-        return values
+        return np.clip(values, min_val, max_val)
     
     def IonAbundance(self, redshift=None, nH_density=None, temperature=None, metal_fraction=None, ion = None):
         """
@@ -403,31 +439,29 @@ class IonTables:
             # read the table
             (table_z, table_LogTs, table_LognHs), table = self.ReadIonizationTable(ion=ion)
             #
-            TInterpol  = np.log10(temperature)
-            Tinterpol  = self.SetLimitRange(TInterpol,table_LogTs.min(),table_LogTs.max())
+            TInterpol  = self.SetLimitRange(np.log10(temperature),table_LogTs.min(),table_LogTs.max())
             nHInterpol = np.log10(nH_density)
             nHInterpol  = self.SetLimitRange(nHInterpol,table_LognHs.min(),table_LognHs.max())
-            zInterpol  = redshift
+            zInterpol  = self.SetLimitRange(np.array(redshift, dtype=float),table_z.min(),table_z.max())
             pts        = np.column_stack((zInterpol, TInterpol, nHInterpol))
             result     = interpolate.interpn((table_z, table_LogTs, table_LognHs), table, pts, method='linear', bounds_error=False, fill_value=None)
-            return result
+            return np.minimum(result, 0.)  # a fraction cannot exceed 1
         if iontable_info["table_type"] == 'ploeckinger':
             ((table_z, table_LogTs, table_LognHs, table_LogZs), table) = self.ReadIonizationTable(ion=ion)
             # We divide by the Solar metallicity since the tables are in log10(Z/Zsol)
             Zsol       = 0.013371374
             Z          = metal_fraction/Zsol
             # The tables treat zero as log10(1e-50)
-            TInterpol  = np.log10(temperature)
-            Tinterpol  = self.SetLimitRange(TInterpol,table_LogTs.min(),table_LogTs.max())
+            TInterpol  = self.SetLimitRange(np.log10(temperature),table_LogTs.min(),table_LogTs.max())
             nHInterpol = np.log10(nH_density)
             nHInterpol  = self.SetLimitRange(nHInterpol,table_LognHs.min(),table_LognHs.max())
-            zInterpol  = redshift
+            zInterpol  = self.SetLimitRange(np.array(redshift, dtype=float),table_z.min(),table_z.max())
             Zinterpol  = np.log10(Z)
 #            Zinterpol[Zinterpol==-34.00] = -50.00
             Zinterpol  = self.SetLimitRange(Zinterpol,table_LogZs.min(),table_LogZs.max())
             pts        = np.column_stack((zInterpol, TInterpol, Zinterpol, nHInterpol))
             result     = interpolate.interpn((table_z, table_LogTs, table_LogZs, table_LognHs), table, pts, method='linear', bounds_error=False, fill_value=None)
-            return result
+            return np.minimum(result, 0.)  # a fraction cannot exceed 1
 
         if iontable_info["table_type"] == 'chimes':
             ((table_z, table_LogTs, table_LognHs, table_LogZs), table) = self.ReadIonizationTable(ion=ion)
@@ -435,17 +469,16 @@ class IonTables:
             Zsol       = 0.0129
             Z          = metal_fraction/Zsol
             # The tables treat zero as log10(1e-50)
-            TInterpol  = np.log10(temperature)
-            Tinterpol  = self.SetLimitRange(TInterpol,table_LogTs.min(),table_LogTs.max())
+            TInterpol  = self.SetLimitRange(np.log10(temperature),table_LogTs.min(),table_LogTs.max())
             nHInterpol = np.log10(nH_density)
             nHInterpol  = self.SetLimitRange(nHInterpol,table_LognHs.min(),table_LognHs.max())
-            zInterpol  = redshift
+            zInterpol  = self.SetLimitRange(np.array(redshift, dtype=float),table_z.min(),table_z.max())
             Zinterpol  = np.log10(Z)
 #            Zinterpol[Zinterpol==-34.00] = -50.00
             Zinterpol  = self.SetLimitRange(Zinterpol,table_LogZs.min(),table_LogZs.max())
             pts        = np.column_stack((zInterpol, TInterpol, Zinterpol, nHInterpol))
             result     = interpolate.interpn((table_z, table_LogTs, table_LogZs, table_LognHs), table, pts, method='linear', bounds_error=False, fill_value=None)
-            return result
+            return np.minimum(result, 0.)  # a fraction cannot exceed 1
         
         if iontable_info["table_type"] == 'cloudy_hm01':
             # Read the ionization table
@@ -463,12 +496,14 @@ class IonTables:
 #            Zinterpol = np.log10(np.where(Z > 10e-35, Z, 10e-35))#TODO: handle 0 metalicities properly
 
             # Define where to sample the 4D grid at
-            pts = np.column_stack((nHInterpol, TInterpol, redshift))
+            zInterpol = self.SetLimitRange(np.array(redshift, dtype=float),table_redshifts.min(),table_redshifts.max())
+            pts = np.column_stack((nHInterpol, TInterpol, zInterpol))
             
             # Return the samples
-            return interpolate.interpn((table_log_hydrogen_number_density, table_log_temps, table_redshifts), table_abundances,
+            result = interpolate.interpn((table_log_hydrogen_number_density, table_log_temps, table_redshifts), table_abundances,
                                        pts,
                                        method='linear', bounds_error=False, fill_value=None)
+            return np.minimum(result, 0.)  # a fraction cannot exceed 1
         
         
         

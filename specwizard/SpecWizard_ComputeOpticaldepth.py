@@ -132,7 +132,7 @@ class ComputeOpticaldepth:
                         projectionSimIon[ion][key]['Value']    = temp_array
     
             sightparams['vel_kms'] = extended_vel_kms
-            sightparams['sight_kms'] = extended_vel_kms.max()
+            sightparams['sight_kms'] = extended_npix * pixel_kms   # N pixels span N*pixel_kms, not (N-1)*pixel_kms
         
         # Generate spectra
         spectra = self.WrapSpectra(

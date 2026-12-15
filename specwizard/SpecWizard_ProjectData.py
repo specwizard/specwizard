@@ -21,20 +21,23 @@ class SightLineProjection:
     def __init__(self, specparams, kernelprojection="Bspline",pixkms=1, verbose=False):
         self.verbose           = verbose
         self.specparams        = specparams
-        self.kernelprojection = specparams["extra_parameters"]['Kernel']
         self.pixkms           = specparams["extra_parameters"]['pixkms']
-        #set kernel
-        if kernelprojection=="Bspline":
+        # set kernel: the Wizard's 'Kernel' setting takes precedence over the constructor argument
+        kernel = specparams["extra_parameters"].get('Kernel', kernelprojection)
+        if kernel in (None, "Gauss"):
+            # "Gauss" was the old Build_Input default, which was never applied: the B-spline was
+            # always used. Keep that behaviour; ask for "TGauss" to use the truncated Gaussian.
+            if kernel == "Gauss" and self.verbose:
+                print("Kernel 'Gauss' is not a valid kernel name; using 'Bspline'. Use 'TGauss' for the truncated Gaussian.")
+            kernel = "Bspline"
+        if kernel == "Bspline":
             columntable      = ColumnTable(Bspline())
-            self.kernelprojection = columntable.Column()
-        
-        elif kernelprojection=="TGauss":
+        elif kernel == "TGauss":
             columntable      = ColumnTable(TGauss())
-            self.kernelprojection = columntable.Column()
-
         else:
-            print("ERROR "+kernelprojection+ " is not a valid kernel." + "\n" + "The valid kernels are: "
-                  + "\n" + " Bspline" + "\n" + " TGauss")
+            raise ValueError("'{0}' is not a valid kernel. The valid kernels are: Bspline, TGauss".format(kernel))
+        self.kernelname       = kernel
+        self.kernelprojection = columntable.Column()
         
         
         #set periodic
@@ -51,8 +54,8 @@ class SightLineProjection:
     def PeriodicDist(self, dx, period, periodic=True):
         # impose peridic boundary conditions, with period = 1
         if periodic:
-            dx[dx<0.5 * period] += period
-            dx[dx>0.5 * period] -= period
+            dx[dx < -0.5 * period] += period
+            dx[dx >  0.5 * period] -= period
         return dx
     
     def PixelSizeCheck(self,pixel_size,hmin):
@@ -141,7 +144,6 @@ class SightLineProjection:
         shift_in_z   = zproj 
         int_zmins    = ((particles['Positions']['Value'][:,2].value - h -shift_in_z) / pix).astype(int) - 1
         zcents       = particles['Positions']['Value'][:,2].value - shift_in_z
-        int_zcents   = np.round(zcents / pix).astype(int)
         int_zmaxs    = ((particles['Positions']['Value'][:,2].value + h - shift_in_z) / pix).astype(int) + 1
 
 
@@ -213,6 +215,17 @@ class SightLineProjection:
         #Redshift has no units so no .in_cgs() conversion               
         Z                = (self.to_physical(particles['Metallicities'])).value
         redshift         = header["Cosmo"]["Redshift"] + np.zeros_like(temperature)
+
+        # Star-forming particles (SFR_properties): either ignore them (zero ion fractions, applied below)
+        # or reset their temperature before the ionization balance is computed.
+        sfr_properties = self.specparams['ionparams'].get('SFR_properties', {})
+        sf_mask        = np.zeros(len(temperature), dtype=bool)
+        if sfr_properties.get('modify_particle', False) and 'StarFormationRate' in particles:
+            sfr_values = particles['StarFormationRate']['Value']
+            sf_mask    = np.asarray(getattr(sfr_values, 'value', sfr_values)) > 0
+            if not sfr_properties.get('ignore_particle', False):
+                temperature = temperature.copy()
+                temperature[sf_mask] = sfr_properties['Temperature [K]']
         for element in elementnames: # compute the abundance (by mass) of each element
             if element == 'Deuterium':
                 massfraction   =  self.CalculateHDI(header, particles["Masses"])
@@ -236,28 +249,33 @@ class SightLineProjection:
         for (element, ion) in ions:
             if ion == 'D I':
                 ComputedIonFractions[ion] = ComputedIonFractions['H I']
+
+        ignore_sf = sfr_properties.get('modify_particle', False) and sfr_properties.get('ignore_particle', False)
+        if ignore_sf and sf_mask.any():
+            for ion in ComputedIonFractions:
+                ComputedIonFractions[ion] = np.where(sf_mask, 0.0, ComputedIonFractions[ion])
         
-        try:
-            SimulationIonFraction = {}
-            SimIons = np.array(list(particles['SimulationIonFractions'].keys()))
-            rho_ion_sim           = {}
-            for SimIon in SimIons:
+        # Ion fractions read from the simulation (only for ions that were also requested)
+        SimulationIonFraction = {}
+        rho_ion_sim           = {}
+        requested_ions        = [ion for (_, ion) in ions]
+        SimIons = [SimIon for SimIon in particles.get('SimulationIonFractions', {}) if SimIon in requested_ions]
+        for SimIon in SimIons:
+            SimulationIonFraction[SimIon] = self.to_physical(particles['SimulationIonFractions'][SimIon]).in_cgs().value
+            if ignore_sf and sf_mask.any():
+                SimulationIonFraction[SimIon] = np.where(sf_mask, 0.0, SimulationIonFraction[SimIon])
 
-                SimulationIonFraction[SimIon] = self.to_physical(particles['SimulationIonFractions'][SimIon]).in_cgs()
+            rho_ion_sim[SimIon]                  = {}
+            rho_ion_sim[SimIon]['Densities']     = {'Value': np.zeros(npix), 'Info': nunit}  # ion mass density
+            rho_ion_sim[SimIon]['Velocities']    = {'Value': np.zeros(npix), 'Info': vunit}  # ion-weighted peculiar velocity
+            rho_ion_sim[SimIon]['MassDensities'] = {'Value': np.zeros(npix), 'Info': runit}  # ion-weighted mass density
+            rho_ion_sim[SimIon]['Temperatures']  = {'Value': np.zeros(npix), 'Info': tunit}  # ion-weigthed temperature
+            rho_ion_sim[SimIon]['Metallicities'] = {'Value': np.zeros(npix), 'Info': zunit}  # ion-weighted metallicity
+            rho_ion_sim[SimIon]['Mass']          = self.specparams["ionparams"]["transitionparams"][SimIon]["Mass"]
+            rho_ion_sim[SimIon]['lambda0']       = self.specparams["ionparams"]["transitionparams"][SimIon]["lambda0"] * unyt.Angstrom
+            rho_ion_sim[SimIon]['f-value']       = self.specparams["ionparams"]["transitionparams"][SimIon]["f-value"] * unyt.dimensionless
+        SimElementIons = [(element, ion) for (element, ion) in ions if ion in SimIons]
 
-                rho_ion_sim[SimIon]                 = {}
-                rho_ion_sim[SimIon]['Densities']    = {'Value': np.zeros(npix), 'Info': nunit}  # ion mass density
-                rho_ion_sim[SimIon]['Velocities']   = {'Value': np.zeros(npix), 'Info': vunit}  # ion-weighted peculiar velocity
-                rho_ion_sim[SimIon]['MassDensities']    = {'Value': np.zeros(npix), 'Info': nunit}  # ion mass density
-
-                rho_ion_sim[SimIon]['Temperatures'] = {'Value': np.zeros(npix), 'Info': tunit}  # ion-weigthed temperature
-                rho_ion_sim[SimIon]['Metallicities']= {'Value': np.zeros(npix), 'Info': zunit}  # ion-weighted metallicity
-                rho_ion_sim[SimIon]['Mass']         = self.specparams["ionparams"]["transitionparams"][SimIon]["Mass"]
-                rho_ion_sim[SimIon]['lambda0']      = self.specparams["ionparams"]["transitionparams"][SimIon]["lambda0"] * unit.Angstrom
-                rho_ion_sim[SimIon]['f-value']      = self.specparams["ionparams"]["transitionparams"][SimIon]["f-value"] * unit.dimensionless
-            
-        except:
-            pass
         # interpolation table for projected kernel
         (btable, ztable), table = self.kernelprojection  
 
@@ -271,65 +289,36 @@ class SightLineProjection:
             izmin   = int_zmins[i]                                               # z-coordinate of first pixel that particle contributes to (maybe negative)
             izmax   = int_zmaxs[i]                                               # z-coordinate of first pixel that particle contributes to (maybe larger than sight line)
 
-            # print(zcent, self.lospart["pos"][i,2])
-            zvals    = (np.arange(izmin, izmax).astype(float)) * pix              # z-values of pixels that this particle contributes to
-            intz     = np.arange(izmin, izmax)                                    # corresponding pixel coordinates
- 
-            zvals   -= zcent                                                      # z-distance between pixel and particle
-            zvals   *= hinv[i]                                                    # z-distance beween pixel and particle in units of smoothing length
-            
-            # restrict to pixels that are inside the smoothing length
-            mask     = (zvals**2 + b[i]**2) < 1.1
-            zvals    = zvals[mask]                                          
-            intz     = np.array(intz[mask])
-            
+            # Pixel edges from the first edge below z-h to the first edge above z+h (inclusive), so that
+            # the differenced cumulative column covers the whole kernel.
+            intz     = np.arange(izmin, izmax + 1)                                # pixel coordinates (left edges)
+            zvals    = intz.astype(float) * pix                                   # z-values of the pixel edges
+            zvals   -= zcent                                                      # z-distance between pixel edge and particle
+            zvals   *= hinv[i]                                                    # in units of smoothing length
 
-            if len(zvals) == 0 or len(zvals) == 1:
-                # print("Error len zvals = 0 .")
-                # print("Pix = ", pix)
-                # print("smoothing length= ", h[i])
-                # print(izmin,izmax)
-                # print("zpos",zcent)
-                # print("assigned pix", int_zcents[i] * pix)
-#                zvals = np.array(int_zcents[i] * pix) + h[i]
-                pts   = np.array([b[i],ztable.max()])
-                diff  = interpolate.interpn((btable, ztable), table, pts, bounds_error=True, fill_value=None)
-                diff *= hinv[i]**2
-                diff /= pix 
-                diff *= mass[i]
-                intz  = int_zcents[i]
-            
+            # Edges outside the kernel are clipped to the table range (where the cumulative column is 0 or
+            # complete) rather than discarded, so that the column density is conserved for any h/pixel ratio.
+            zvals    = np.clip(zvals, ztable.min(), ztable.max())
+            bvals    = np.zeros_like(zvals) + b[i]                                # impact parameter in units of smoothing length
+            pts      = np.column_stack((bvals, zvals))                            # points (b,z) that particle contributes to
+            column   = interpolate.interpn((btable, ztable), table, pts, bounds_error=True, fill_value=None)
+            column  *= hinv[i]**2 # scale integral for h=1, to the actual value of h
+
+            # difference the cumulative column to get the contribution to each pixel [intz[k], intz[k]+1)
+            diff     = np.diff(column) / pix
+            intz     = intz[:-1]
+
+            # account for periodic boundary conditions. A sightline shorter than the box is not periodic:
+            # contributions outside it are discarded instead of being folded back onto it.
+            if self.periodic and not self.specparams['short-LOS']:
+                intz = np.mod(intz, npix)
             else:
-                bvals    = np.zeros_like(zvals) + b[i]                                # impact parameter in units of smoothing length
-                pts      = np.column_stack((bvals, zvals))                            # points (b,z) that particle contributes to
-    #            column   = interpolate.interpn((btable, ztable), table, pts, bounds_error=False, fill_value=None) # cumulative column density contributed to these pixels
-                try:
-                    column   = interpolate.interpn((btable, ztable), table, pts, bounds_error=True, fill_value=None)
-                except:
-                    print("bounds error: ", izmin, izmax, 1./hinv[i])
-                    print("btable: ", btable.min(), btable.max())
-                    print("ztable: ", ztable.min(), ztable.max())
-                    print("bvals = ", bvals)
-                    print("zvals = ", zvals)
-                    
-                column  *= hinv[i]**2 # scale integral for h=1, to the actual value of h
-                
-                
-                # difference the cumulative column to get the contribution to each pixel
-                diff     = (np.roll(column, -1) - column) / pix
-                diff[-1] = 0
-                
-                # account for periodic boundary conditions
-                if self.periodic:
-                    intz[intz<0]    += npix
-                    intz[intz>=npix]-= npix
-                else:
-                    mask = (intz >=0) & (intz < npix)
-                    intz = intz[mask]
-                    diff = diff[mask]
-                    
-                diff  *= mass[i]       # multiply with mass of particle                                                 
-            
+                mask = (intz >= 0) & (intz < npix)
+                intz = intz[mask]
+                diff = diff[mask]
+
+            diff  *= mass[i]       # multiply with mass of particle
+
             mdiff  = np.copy(diff) # save mass-weighted kernel contribution
             # density-weighted quantities
             rho_tot['Densities']['Value'][intz]     += diff
@@ -354,21 +343,13 @@ class SightLineProjection:
                 rho_ion[ion]['Temperatures']['Value'][intz]  += diff * temperature[i]
                 rho_ion[ion]['MassDensities']['Value'][intz] += diff * density[i]
                 rho_ion[ion]['Metallicities']['Value'][intz] += diff * Z[i]
-            try:
-                Ions2do = np.array([ions[i][1] for i in range(len(ions))])
-                maskindx = np.where(np.in1d(Ions2do,SimIons))[0]
-
-                for (element, ion) in np.array(ions)[maskindx]:
-                    diff = mdiff * ParticleAbundances[element]["massfraction"][i] * SimulationIonFraction[ion][i]
-                    rho_ion_sim[ion]['Densities']['Value'][intz]    += diff
-                    rho_ion_sim[ion]['Velocities']['Value'][intz]   += diff * vz[i]
-                    rho_ion_sim[ion]['Temperatures']['Value'][intz] += diff * temperature[i]
-                    rho_ion_sim[ion]['MassDensities']['Value'][intz] += diff * density[i]
-                    rho_ion_sim[ion]['Metallicities']['Value'][intz] += diff * Z[i]
-
-
-            except:
-                pass
+            for (element, ion) in SimElementIons:
+                diff = mdiff * ParticleAbundances[element]["massfraction"][i] * SimulationIonFraction[ion][i]
+                rho_ion_sim[ion]['Densities']['Value'][intz]     += diff
+                rho_ion_sim[ion]['Velocities']['Value'][intz]    += diff * vz[i]
+                rho_ion_sim[ion]['Temperatures']['Value'][intz]  += diff * temperature[i]
+                rho_ion_sim[ion]['MassDensities']['Value'][intz] += diff * density[i]
+                rho_ion_sim[ion]['Metallicities']['Value'][intz] += diff * Z[i]
         
         # normalize peculiar velocity,temperature and metallicity by density
         mask = rho_tot['Densities']['Value'] > 0
@@ -442,8 +423,7 @@ class SightLineProjection:
                   'Mass-weighted': rho_tot}
                   
 
-        try:
-            
+        if SimIons:
             for SimIon in SimIons:
                 mask = rho_ion_sim[SimIon]['Densities']['Value'] > 0
                 rho_ion_sim[SimIon]['Velocities']['Value'][mask]     /= rho_ion_sim[SimIon]['Densities']['Value'][mask]
@@ -459,13 +439,11 @@ class SightLineProjection:
                                                                     'Value': hydrogen_number_density['Value'].copy(),
                                                                     'Info': hydrogen_number_density['Info'].copy(),
                                                                 }
-                                                                
+                                                            
 
 
 
             result['SimIon-weighted'] = rho_ion_sim
-        except:
-            pass
 
         
         return result

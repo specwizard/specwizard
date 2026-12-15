@@ -104,7 +104,7 @@ Example:
             fname: null
             ions: [['Hydrogen', 'H I'],['Helium','He II'],['Carbon','C III'],['Carbon','C IV'],['Oxygen','O VI'],['Silicon','Si IV']]
             SFR_properties:
-                modify_particle: True
+                modify_particle: False   # True: treat star-forming gas as set below
                 ignore_particle: False
                 Temperature [K]: 1.0E+4    # Putting the plus sign between E and the number is important to not be processed as a string. 
             atomfile: atom_info.hdf5
@@ -122,10 +122,12 @@ Example:
 
 ``ions``: List of elements and Ions to calculate the absorption  e,g ``[[Hydrogen, H I],[Oxygen, O VI],...]``
 
-``SFR_properties``:  if ``modify_particle: True`` we will deal with Star Forming Particles in one of two ways:
+``SFR_properties``:  if ``modify_particle: False`` (the default), star-forming particles are treated like all other gas.
+If ``modify_particle: True`` we will deal with Star Forming Particles in one of two ways:
 
  - If ``ignore_particle = True``, will set to zero the IonizationFraction of SFR particles. 
- - If ``ignore_particle = False`` we will set the Temperature of SFR by the value indicated in ``'Temperature [K]'``. 
+ - If ``ignore_particle = False`` we will set the Temperature of SFR by the value indicated in ``'Temperature [K]'``
+   before the ion fractions are computed.
 
 
 ------------
@@ -194,6 +196,7 @@ Optional parameters for more advanced use. If the section is omitted the default
 
         extraparams:
             periodic: true
+            Kernel: Bspline
             pixkms: 1
             ReadIonFrac:
                 ReadIonFrac: false
@@ -205,7 +208,12 @@ Optional parameters for more advanced use. If the section is omitted the default
 
 ``periodic``: Turn on/off periodic boundary conditions.
 
+``Kernel``: SPH kernel used to project the particles onto the sightline, ``Bspline`` (cubic spline, M4)
+or ``TGauss`` (truncated Gaussian).
+
 ``pixkms``: Pixel size of the spectrum in km/s.
+
+Each key is optional: a key that is left out takes the default shown above.
 
 ``ReadIonFrac``: Read ion fractions directly from the simulation output (e.g. the
 neutral hydrogen abundance computed on the fly, or from an Urchin file given by

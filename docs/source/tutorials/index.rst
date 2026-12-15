@@ -14,3 +14,4 @@ configuration file at your own data.
    atomic_data
    lyman_limit
    Deuterium-Example
+   paper_dla_long_spectrum

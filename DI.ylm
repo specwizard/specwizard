@@ -28,7 +28,7 @@ ionparams:
     fname: null
     ions: [['Hydrogen', 'H I'],['Deuterium', 'D I'], ['Helium','He II']]
     SFR_properties:
-        modify_particle: True
+        modify_particle: False   # True: treat star-forming gas as set below
         ignore_particle: False
         Temperature [K]: 1.0E+4    # Putting the plus sign between E and the number is important to not be processed as a string. 
     atomfile: /cosma7/data/dp004/dc-aram1/specwizard/specwizard/atom_info.hdf5

@@ -4,6 +4,7 @@ import random
 from scipy.interpolate import interp1d
 from scipy.signal import convolve
 from .Phys import ReadPhys
+from .SpecWizard_SaveOpticaldepth import OD_GROUP, OD_GROUP_LEGACY
 import unyt 
 
 constants = ReadPhys()
@@ -56,8 +57,12 @@ class Analyse_Opticaldepth:
             # determine redshift
             self.z = hfile['Header'].attrs.get('Redshift')
 
+            # sightline groups present in the file (LOS_<n>, sorted by n)
+            self.los_names = self.find_los_groups(hfile)
+            los0 = self.los_names[0]
+
             # determine number of pixels for each sight line
-            self.variable = 'LOS_0/' + self.element + '/' + self.ion + '/' + 'optical depth-weighted'
+            self.variable = self.find_od_group(hfile, los0)
 
             self.npix = hfile[self.variable].attrs.get("npix")
 
@@ -69,13 +74,35 @@ class Analyse_Opticaldepth:
 
             # determine length of spectrum
             try:
-                self.box_kms = unyt.unyt_array.from_hdf5(fname,dataset_name='Box_kms', group_name='LOS_0')
+                self.box_kms = unyt.unyt_array.from_hdf5(fname,dataset_name='Box_kms', group_name=los0)
             except:
-                self.box_kms = self.ReadVariable('LOS_0/Box_kms')
+                self.box_kms = self.ReadVariable(los0 + '/Box_kms')
                 self.box_kms = self.box_kms['Value']
 
             # create velocity array
             self.vHubble = np.arange(self.npix) * self.pix_kms
+            hfile.close()
+
+    @staticmethod
+    def find_los_groups(hfile):
+        '''Return the names of the sightline groups ('LOS_<n>') in an open hdf5 file, sorted by n.'''
+        names = [key for key in hfile.keys() if key.startswith('LOS_')]
+        def los_number(name):
+            try:
+                return int(name[len('LOS_'):])
+            except ValueError:
+                return np.inf
+        return sorted(names, key=los_number)
+
+    def find_od_group(self, hfile, los):
+        '''Return the path of the optical depth-weighted group of this ion for sightline los.
+           Accepts both OD_GROUP ('Ion optical depth-weighted', preferred) and
+           OD_GROUP_LEGACY ('optical depth-weighted').'''
+        base = los + '/' + self.element + '/' + self.ion + '/'
+        for groupname in (OD_GROUP, OD_GROUP_LEGACY):
+            if base + groupname in hfile:
+                return base + groupname
+        raise KeyError("No optical depth-weighted group found under " + base)
 
     def ReadHeader(self):
         groupname = "Header"
@@ -133,23 +160,24 @@ class Analyse_Opticaldepth:
 
         # Create an array to store results
         result = []
-        var_path = f'LOS_{0}/{self.element}/{self.ion}/optical depth-weighted/'
+        los_names = self.find_los_groups(hfile)
+        var_path = self.find_od_group(hfile, los_names[0]) + '/'
         self.line_f0 = self.ReadVariable(var_path+'f-value')
         self.line_l0 = self.ReadVariable(var_path+'lambda0')
 
         # self.line_f0 = hfile[var_path+'f-value'][...]
         # self.line_l0 = hfile[var_path+'lambda0'][...]
-        # Iterate over sightlines and read optical depths
-        for sight in np.arange(self.nsight):
+        # Iterate over the sightlines present in the file and read optical depths
+        for los in los_names:
             try:
                  
-                varname = f'LOS_{sight}/{self.element}/{self.ion}/optical depth-weighted/Optical depths'
+                varname = self.find_od_group(hfile, los) + '/Optical depths'
                 OD = self.ReadVariable(varname)
                 values = OD['Value']
 #                values = np.array(hfile[varname][...])
                 result.append(values)
             except KeyError:
-                print(f"Warning! Problem reading sightline #{sight}")
+                print(f"Warning! Problem reading sightline {los}")
 
         # Close the HDF5 file
         hfile.close()
@@ -404,39 +432,43 @@ class Analyse_Opticaldepth:
     def even(self,n):
         
         # return true if input n is even, else returns false
-        if (np.int(n/2)*2 == n):
-            return True
-        else:
-            return False
-    def Convolve(self,flux, FWHM):
+        return int(n) % 2 == 0
+
+    def Convolve(self,flux, FWHM, vx=None):
         """
         Convolve the input flux with a Gaussian line-spread function simulating instrumental broadening.
 
+        The Gaussian is normalised to unit sum on the pixel grid, so that the total flux is conserved
+        (away from the edges of the spectrum, which are zero-padded).
+
         Args:
             flux (numpy.ndarray): Array of flux values.
-            FWHM (float): Full-width at half maximum for the Gaussian broadening.
+            FWHM (float): Full-width at half maximum for the Gaussian broadening, in the units of the
+                velocity grid (km/s).
+            vx (numpy.ndarray, optional): Velocity grid of flux. Defaults to self.vHubble.
 
         Returns:
             dict: Dictionary containing the convolved flux, wavelength, and FWHM.
         """
         
 #        wave = spectrum["wave"]
-        wave = self.vHubble
-        L    = wave[-1]
+        if vx is None:
+            vx = self.vHubble
+        wave = np.asarray(vx, dtype=float)
         dx   = wave[1:] - wave[0:-1]
 #        dx   = np.concatenate([dx, [spectrum['L']-wave[-1]]])
-        dx   = np.concatenate([dx, [L-wave[-1]]])
+        dx   = np.concatenate([dx, [dx[-1]]])
 
         wave = wave + 0.5 * dx
 #        flux = spectrum["flux"]
 
         # create Gaussian
-        sigmaG    = FWHM / (2*np.log(2))  # Gaussian's standard deviation
+        sigmaG    = float(FWHM) / (2*np.sqrt(2*np.log(2)))  # Gaussian's standard deviation
         n         = len(wave)
         if self.even(n):
-            nc = np.int(n/2-1)
+            nc = int(n/2-1)
         else:
-            nc = np.int((n+1)/2)-1
+            nc = int((n+1)/2)-1
         waveG     = wave - wave[nc]
         Gauss     = np.exp(-(waveG)**2 / (2*sigmaG**2)) / (np.sqrt(2.*np.pi*sigmaG**2))
         #
@@ -497,93 +529,122 @@ class Analyse_Opticaldepth:
         #newspectrum["flux"] = ynew
         return ynew
 
-    def Noise(self,spectrum, SNR=100, seed=-1, Poisson=True):
-        '''Generate noise for a spectrum.
+    @staticmethod
+    def _rng(seed=None):
+        '''Random number generator; seed=None or a negative seed (old convention: -1) gives a random initialisation.'''
+        if seed is not None and seed < 0:
+            seed = None
+        return np.random.default_rng(seed)
+
+    def Noise(self, flux, SNR=100, sigma_readout=0., seed=None):
+        '''Add Gaussian noise to a (continuum normalised) flux array.
+
+        The noise has standard deviation sigma = sqrt(flux/SNR**2 + sigma_readout**2):
+        the first term is photon noise scaled such that the signal-to-noise is SNR
+        at the continuum level (flux = 1), the second is a flux-independent read-out noise.
 
         Args:
-            spectrum: spectrum dictionary.
-            SNR: value of the signal-to-noise at the continuum level.
-            seed: random seed. If ``seed <= 0`` the random number generator is
-                initialised randomly, otherwise it is set to ``seed``.
-            Poisson: if True, generate Poisson-distributed noise with zero mean and
-                this SNR; if False, generate Gaussian-distributed noise.
+            flux (numpy.ndarray): flux, e.g. exp(-tau), normalised to 1 at the continuum.
+            SNR (float): signal-to-noise at the continuum level.
+            sigma_readout (float): standard deviation of the read-out noise (in units of the continuum).
+            seed (int, optional): random seed; None (or negative) initialises the generator randomly.
 
         Returns:
-            For each entry in flux, the corresponding value of the noise.
+            numpy.ndarray: flux + noise.
         '''
-        if seed <=0:
-            np.random.seed(None)
-        else:
-            np.random.seed(seed)
+        rng   = self._rng(seed)
+        flux  = np.asarray(flux, dtype=float)
 
         # compute standard deviation
-        sigma = np.sqrt(1./SNR)
+        sigma = np.sqrt(np.clip(flux, 0, None) / SNR**2 + sigma_readout**2)
 
         # generate noise
-        noise = None
+        noise = rng.normal(loc=0., scale=1., size=flux.shape) * sigma
+        return flux + noise
         
-    def add_instrument_gaussian(self,tau,FWHM_kms = 2.6,vx =0):
+    def add_instrument_gaussian(self,flux,FWHM_kms = 2.6,vx =None):
         """
-        Apply Gaussian convolution to simulate instrument noise on optical depth data.
+        Convolve a flux array with a Gaussian line-spread function to simulate the instrumental resolution.
+
+        Note: the convolution must be applied to the flux, i.e. pass exp(-tau), not the optical depth tau.
 
         Args:
-            tau (numpy.ndarray): Optical depth data.
+            flux (numpy.ndarray): Flux (exp(-tau)) on the velocity grid vx.
             FWHM_kms (float): Full-width at half maximum in km/s. Defaults to 2.6 km/s.
-            vx (numpy.ndarray or int): Velocity array for convolution; default is 0, meaning self.vkms is used.
+            vx (numpy.ndarray): Velocity array [km/s] of flux (uniform pixels). Required; if not given
+                self.vHubble is used when available.
 
         Returns:
-            numpy.ndarray: Convolved optical depth data.
+            numpy.ndarray: Convolved flux, same length as flux.
         """
-        if len(vx) == 0:
-            vx = self.vkms
-            
-        sigma    = FWHM_kms/(2*np.sqrt(2*np.log(2)))
-        mu       = np.mean(vx)
-        gaussian = np.exp(-np.power(vx - mu, 2.) / (2 * np.power(sigma, 2.)))
-        tau_conv = convolve(tau,gaussian,mode='same') #/ np.sum(gaussian)
-        
-            
+        if vx is None:
+            if not hasattr(self, 'vHubble'):
+                raise ValueError("add_instrument_gaussian: a velocity array vx is required")
+            vx = self.vHubble
+        vx    = np.asarray(vx, dtype=float)
+        flux  = np.asarray(flux, dtype=float)
+        if len(vx) != len(flux):
+            raise ValueError("add_instrument_gaussian: vx and flux must have the same length")
 
-        return tau_conv
-    def read_out_noise(self,rebinned_flux, variance=0.05,seed=-1):
+        sigma    = float(FWHM_kms)/(2*np.sqrt(2*np.log(2)))
+        dv       = np.abs(np.median(np.diff(vx)))
+        # Gaussian kernel on the pixel grid out to +- 4 sigma, normalised to unit sum
+        nhalf    = max(int(np.ceil(4 * sigma / dv)), 1)
+        x        = np.arange(-nhalf, nhalf + 1) * dv
+        gaussian = np.exp(-x**2 / (2 * sigma**2))
+        gaussian /= np.sum(gaussian)
+        # pad with the edge values so the continuum is not suppressed at the ends of the spectrum
+        padded    = np.pad(flux, nhalf, mode='edge')
+        flux_conv = convolve(padded, gaussian, mode='same')[nhalf:nhalf + len(flux)]
+
+        return flux_conv
+
+    def read_out_noise(self,rebinned_flux, variance=0.05,seed=-1, SNR=None, sigma=None):
         """
         Add Gaussian read-out noise to rebinned flux data.
 
+        The standard deviation of the noise is sigma if given, else 1/SNR if SNR is given,
+        else sqrt(variance).
+
         Args:
-            rebinned_flux (numpy.ndarray): Array of rebinned flux values.
+            rebinned_flux (numpy.ndarray): Array of rebinned flux values (continuum = 1).
             variance (float): Variance of the Gaussian noise to add. Default is 0.05.
-            seed (int): Seed for random number generation; if -1, initializes randomly.
+            seed (int): Seed for random number generation; if -1 (or None), initializes randomly.
+            SNR (float, optional): signal-to-noise at the continuum; sets sigma = 1/SNR.
+            sigma (float, optional): standard deviation of the noise.
 
         Returns:
-            numpy.ndarray: Noise array for the rebinned flux.
+            numpy.ndarray: rebinned flux + read-out noise.
         """
-        if seed != -1:
-            np.random.seed(seed)
-            
-        sigma = np.sqrt(variance)
+        rng = self._rng(seed)
+        if sigma is None:
+            sigma = 1. / SNR if SNR is not None else np.sqrt(variance)
+        rebinned_flux = np.asarray(rebinned_flux, dtype=float)
         
-        noise = np.random.normal(loc=0,scale = sigma, size = len(rebinned_flux))
+        noise = rng.normal(loc=0,scale = sigma, size = rebinned_flux.shape)
         
-        return noise
+        return rebinned_flux + noise
     
-    def sh_noise(self,rebinned_flux, mean=1,seed=-1):
+    def sh_noise(self,rebinned_flux, mean=1,seed=-1, SNR=100):
         """
-        Add Poisson noise to the rebinned flux data.
+        Add Poisson (photon/shot) noise to the rebinned flux data.
+
+        The flux is converted to photon counts, flux * SNR**2, so that the signal-to-noise is SNR
+        at the continuum (flux = 1); the counts are Poisson sampled and converted back to flux.
 
         Args:
-            rebinned_flux (numpy.ndarray): Array of rebinned flux values.
-            mean (float): Mean of the Poisson distribution for the noise. Default is 1.
-            seed (int): Seed for random noise generation; if -1, initializes randomly.
+            rebinned_flux (numpy.ndarray): Array of rebinned flux values (continuum = 1).
+            mean (float): Ignored; kept for backwards compatibility.
+            seed (int): Seed for random noise generation; if -1 (or None), initializes randomly.
+            SNR (float): signal-to-noise at the continuum level. Default is 100.
 
         Returns:
-            numpy.ndarray: Array of Poisson noise values.
+            numpy.ndarray: flux with Poisson noise.
         """
-        if seed != -1:
-            np.random.seed(seed)
+        rng    = self._rng(seed)
+        counts = np.clip(np.asarray(rebinned_flux, dtype=float), 0, None) * SNR**2
       
-        noise = np.random.poisson(lam=mean, size = len(rebinned_flux))
-        
-        return noise
+        return rng.poisson(lam=counts) / SNR**2
         
 
     def gauss_decomposition(self,  ODs,  tresh=[14, 15, 16],scale_factor=1):

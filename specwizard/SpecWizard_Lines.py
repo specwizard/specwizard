@@ -101,12 +101,14 @@ class Lines:
         
         # extent velocity range
         pixel_velocity_kms = np.concatenate((self.v_kms - self.box_kms, self.v_kms, self.v_kms + self.box_kms))
-        tau                     = np.zeros_like(pixel_velocity_kms)
-        densities               = np.zeros_like(pixel_velocity_kms) #* column_densities
-        velocities              = np.zeros_like(pixel_velocity_kms) #* vion_kms
-        temperatures            = np.zeros_like(pixel_velocity_kms) #* Tions.units
-        hydrogen_densities      = np.zeros_like(pixel_velocity_kms) #* hydrogen_number_densities.units
-        Zties                   = np.zeros_like(pixel_velocity_kms) # is metallicities but is conflicting with method input
+        # plain arrays: the sums below are done without units, which are given back afterwards
+        nextended               = len(pixel_velocity_kms)
+        tau                     = np.zeros(nextended)
+        densities               = np.zeros(nextended)
+        velocities              = np.zeros(nextended)
+        temperatures            = np.zeros(nextended)
+        hydrogen_densities      = np.zeros(nextended)
+        Zties                   = np.zeros(nextended) # is metallicities but is conflicting with method input
 
         no_unyt_pixel_velocity_kms = pixel_velocity_kms.in_cgs().value
 
@@ -145,10 +147,12 @@ class Lines:
         Zties                   /= pix_cms
 
         # Give back units 
-        densities               *= d_unit 
-        velocities              *= vion_unit 
-        temperatures            *= T_unit
-        hydrogen_densities      *= h_unit
+        tau                     = tau * unyt.dimensionless
+        densities               = densities * d_unit
+        velocities              = velocities * vion_unit
+        temperatures            = temperatures * T_unit
+        hydrogen_densities      = hydrogen_densities * h_unit
+        Zties                   = Zties * unyt.dimensionless
         nint                    =  self.npix
         
         if periodic:

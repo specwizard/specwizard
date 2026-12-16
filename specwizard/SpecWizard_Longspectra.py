@@ -149,10 +149,10 @@ class LongSpectra:
     
         self.contaminant_lambda0s = contaminant_lambda0
     
-    def check_if_ion_contaminates(self,ions_we_want,z=False):
+    def check_if_ion_contaminates(self,ions_we_want,z=None):
         ions2do = []
         cont_lambdas = self.contaminant_lambda0s.copy()
-        if z:
+        if z is not None:
             lambda_mask = np.where( (self.lambda_max >= (cont_lambdas * (1+z))) & (self.lambda_min <= (cont_lambdas * (1+z))))[0]
             cont_lambdas = cont_lambdas[lambda_mask]
 
@@ -461,15 +461,16 @@ class LongSpectra:
             rd.seed(42)
         self.contaminant_lambda0()
 
+        # The ions the user asked for. Which of them are visible depends on z, so this list is kept as it is.
+        requested_ions = list(wizard['ionparams']['Ions'])
+        ions_we_want   = list(wizard['ionparams']['ions-available']) if self.all_contaminants else requested_ions
+
         while z<z_qsr:
             print('Doing z: ',z)
             # We get choose randomly or not, a file and a los that is within dz
-            ions_we_want     = wizard['ionparams']['Ions']
-            if self.all_contaminants:
-                ions_we_want = wizard['ionparams']['ions-available']
-
             ions2do = self.check_if_ion_contaminates(ions_we_want,z)
-            self.wizard['ionparams']['Ions'] = ions2do
+            # Without visible ions the sightline is still set up, to find the redshift of the next one
+            self.wizard['ionparams']['Ions'] = list(ions2do) if ions2do else list(ions_we_want)
  
             los_dict = self.get_file_and_los(z,random=False)
 
@@ -497,10 +498,12 @@ class LongSpectra:
             wizard['z_los']  = {}
             wizard['z_los']['Info'] = 'Scaled redshift to match its correspondant place in the long spectra'
             wizard['z_los']['Value'] = z_sim 
-            coven.append(wizard)
-            redshifts.append(z_sim)
+            if ions2do:
+                coven.append(wizard)
+                redshifts.append(z_sim)
             z += dz_sim
-            
+
+        self.wizard['ionparams']['Ions'] = requested_ions
         return coven,redshifts
 
     def do_long_spectra(self,coven=[]):
@@ -517,10 +520,13 @@ class LongSpectra:
         long_tau       = np.zeros_like(velocity_array,dtype=float)
         self.velocity_array = velocity_array
 
-        wizard = coven[0]
-        ions_we_want     = wizard['ionparams']['Ions']
+        if len(coven) == 0:
+            raise ValueError("No sightlines to build a long spectrum from: check that the requested ions have lines "
+                             "between lambda_min and lambda_max, and that file_dir has files within delta_z.")
+        # all ions that appear in any of the segments, each once and in order
+        ions_we_want     = list(dict.fromkeys(tuple(ion) for wizard in coven for ion in wizard['ionparams']['Ions']))
         if self.all_contaminants:
-            ions_we_want = wizard['ionparams']['ions-available']
+            ions_we_want = coven[0]['ionparams']['ions-available']
 
         ions2do = self.check_if_ion_contaminates(ions_we_want)
         long_spectra   = {}
@@ -618,23 +624,20 @@ class LongSpectra:
             strongest_l0 = longspectra['Ions'][(element,ion)]["lambda0"]
             strongest_fv = longspectra['Ions'][(element,ion)]["f-value"]
 
-            velocity_start  = self.vel_from_wv(strongest_l0,self.lambda_min,c_kms).value
-            velstart_indx   = self.find_index(velocity_array,velocity_start)
+            tau_strong   = longspectra['Ions'][(element,ion)]['Optical depths']['Value'].value
 
-            last_indx      = np.where(longspectra['Ions'][ (element,ion)]["Optical depths"]['Value'].value>0)[0][-1]
-            len_arr        = last_indx-velstart_indx+1
-            end_indx       = velstart_indx+len_arr
-
-            tau_strong     = (longspectra['Ions'][(element,ion)]['Optical depths']['Value'].value)[velstart_indx:end_indx] / (strongest_l0 * strongest_fv)
-            
             for (lambda0,fvalue) in linevals:
-
-                scale_tau       = tau_strong * (lambda0*fvalue) 
-                temp_tau        = np.zeros_like(longspectra['Ions'][ (element,ion)]["Optical depths"]['Value'].value)
-                velocity_start  = self.vel_from_wv(lambda0,self.lambda_min,c_kms).value
-                scale_tau,velstart_indx,end_indx = self.velocity_index_check(scale_tau,velocity_start,velocity_array,len_arr)
-                    
-                temp_tau[velstart_indx:end_indx] = scale_tau
+                # Every line of the ion follows the strongest one, shifted by a fixed velocity c ln(lambda0/strongest)
+                # and scaled by f lambda0. The part shifted beyond the edges of the spectrum is cut off.
+                temp_tau = np.zeros_like(tau_strong)
+                if strongest_fv > 0:                                # 0 if no segment contained this ion
+                    ratio = float(lambda0 / strongest_l0)
+                    scale = ratio * float(fvalue / strongest_fv)
+                    shift = int(np.round(np.log(ratio) * c_kms.value / self.pixkms))
+                    if 0 <= shift < len(tau_strong):
+                        temp_tau[shift:] = tau_strong[:len(tau_strong)-shift] * scale
+                    elif -len(tau_strong) < shift < 0:
+                        temp_tau[:shift] = tau_strong[-shift:] * scale
 
                 all_lines[(element,ion)][lambda0] = temp_tau
             

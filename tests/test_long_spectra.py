@@ -148,6 +148,53 @@ def test_contaminants_are_kept_per_ion(make_long):
     assert silicon4['total'].value.sum() == pytest.approx(expected, rel=1e-2)
 
 
+@pytest.mark.parametrize('lambda_min', [945., 1300., 4000.])
+def test_contaminant_position_does_not_depend_on_lambda_min(make_long, lambda_min):
+    """The lines were misplaced or lost when the spectrum starts redward of their rest wavelength."""
+    long = make_long(ions=(HI, SI4), lambda_min=lambda_min)
+    spectrum = long.add_contaminants(one_segment(long, 3.)[0])
+    wavelength = spectrum['wavelengths'].value
+    for ion, line, weaker_line, strength in ((HI, LYA, 1025.7223, 0.0791 / 0.4164),
+                                             (SI4, 1393.76018, 1402.77291, 0.254 / 0.513)):
+        strong = spectrum['Ions'][ion]['Optical depths']['Value'].value
+        weak = spectrum['Ions'][ion]['Contaminants'][weaker_line].value
+        assert weak.sum() == pytest.approx(strong.sum() * strength * weaker_line / line, rel=1e-6)
+        ratio = np.average(wavelength, weights=weak) / np.average(wavelength, weights=strong)
+        assert ratio == pytest.approx(weaker_line / line, rel=1e-5)                          # 3 km/s
+
+
+def test_contaminants_beyond_the_spectrum_are_cut_off(make_long):
+    """Lyman-beta of a z = 3 segment lies at 4103 A, blueward of this spectrum."""
+    long = make_long(lambda_min=4200.)
+    contaminants = long.add_contaminants(one_segment(long, 3.)[0])['Ions'][HI]['Contaminants']
+    assert contaminants[1025.7223].value.sum() == 0
+
+
+def test_contaminants_of_an_ion_without_absorption(make_long):
+    long = make_long(ions=(HI, SI4))
+    spectrum, _ = one_segment(long, 3.)
+    spectrum['Ions'][SI4]['Optical depths']['Value'] *= 0
+    contaminants = long.add_contaminants(spectrum)['Ions'][SI4]['Contaminants']
+    assert contaminants['total'].value.sum() == 0
+
+
+def test_long_spectrum_starting_redward_of_the_lines(make_long):
+    """create_coven crashed if no line was visible at z = 0, and dropped ions for good once they were out of range.
+    Here Si IV becomes visible at z = 1.5 and H I at z = 1.9."""
+    ions = (HI, SI4)
+    long = make_long(redshifts=np.arange(0, 3.5, 0.5), box=50., ions=ions, lambda_min=3500.)
+    coven, redshifts = long.create_coven()
+    redshifts = np.array(redshifts, dtype=float)
+    assert redshifts[0] == pytest.approx(3500. / 1402.77291 - 1, abs=0.06)
+    assert redshifts[-1] > 3.1
+    for wizard, z in zip(coven, redshifts):
+        assert (SI4 in wizard['ionparams']['Ions']) and ((HI in wizard['ionparams']['Ions']) or LYA * (1 + z) < 3500)
+    assert long.wizard['ionparams']['Ions'] == list(ions)                              # the user's setting is kept
+    spectrum = long.do_long_spectra([coven[0], coven[-1]])
+    assert set(spectrum['Ions']) == set(ions)
+    assert all(fields['Optical depths']['Value'].max() > 0 for fields in spectrum['Ions'].values())
+
+
 def test_rebin_to_spectrograph(make_long):
     """Finding 17: rebin_to_spectrograph looked for keys that no longer exist."""
     long = make_long()

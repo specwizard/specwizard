@@ -126,7 +126,7 @@ class ColumnTable:
         # Verify normalization of the 3D integral
         qs     = np.arange(0,3,1/100)
         func   = 4 * np.pi * qs**2 * kernel(qs)
-        integ  = np.trapz(func,qs)
+        integ  = integrate.trapezoid(func,qs)
         print('Spherical integral yields {0:1.0f}'.format(integ))
 
         # plot kernel, and column density as a function of impact parameter

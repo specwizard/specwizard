@@ -73,27 +73,7 @@ class ReadData:
         Raises:
             ValueError: If the simulation type is not supported.
         """
-        simtype = self.simtype
-        if simtype == "eagle":            
-            eagle = ReadEagle(self.wizard, verbose=self.verbose)
-            header = eagle.read_header()
- 
-        elif simtype in ["swift", "swift_qlya", "colibre"]:
-            swift = ReadSwift(self.wizard, verbose=self.verbose)
-            header = swift.read_header()
-
-        elif simtype == "illustris":
-            illustris = ReadIllustris(self.wizard, verbose=self.verbose)
-            header = illustris.read_header()
-
-        elif simtype == "hydrangea":
-            hydrangea = ReadHydrangea(self.wizard, verbose=self.verbose)
-            header = hydrangea.read_header()
-
-        else:
-            raise ValueError("Simulation not supported!")
-        
-        return header
+        return self._reader().read_header()
 
     def read_particles(self):
         """
@@ -109,26 +89,43 @@ class ReadData:
         Raises:
             ValueError: If the simulation type is not supported.
         """
-        simtype = self.simtype
-        if simtype == "eagle":            
-            eagle = ReadEagle(self.wizard)
-            particles, sightline = eagle.read_particles()
- 
-        elif simtype in ["swift", "swift_qlya", "colibre"]:
-            swift = ReadSwift(self.wizard)
-            particles, sightline = swift.read_particles()
+        return self._format(*self._reader().read_particles())
 
-        elif simtype == "illustris":
-            illustris = ReadIllustris(self.wizard)
-            particles, sightline = illustris.read_particles()
+    def read_particles_many(self, sightlines):
+        """
+        Read the particles of many sightlines, reading the snapshot only once.
 
-        elif simtype == "hydrangea":
-            hydrangea = ReadHydrangea(self.wizard)
-            particles, sightline = hydrangea.read_particles()
+        The smallest region that contains all the sightlines is read, and only the particles that contribute to at
+        least one of them are kept.
 
-        else:
+        Args:
+            sightlines (list): Sightline dictionaries, as returned by read_sightlines.
+
+        Returns:
+            iterator: For each sightline, the same dictionary that read_particles returns.
+        """
+        if self.snaptype != 'snapshot':
+            raise ValueError("A list of sightlines needs a full snapshot (snap_type: snapshot); "
+                             "the sightlines of a LOS file are chosen with nsight.")
+        reader = self._reader()
+        reader.share_read(sightlines)
+
+        def read_each():
+            for i, sightline in enumerate(sightlines):
+                self.wizard['sightline'] = dict(sightline)
+                reader.use_sightline(i)
+                yield self._format(*reader.read_particles())
+        return read_each()
+
+    def _reader(self):
+        """The reader for this type of simulation."""
+        readers = {'eagle': ReadEagle, 'swift': ReadSwift, 'swift_qlya': ReadSwift, 'colibre': ReadSwift,
+                   'hydrangea': ReadHydrangea}
+        if self.simtype not in readers:
             raise ValueError("Simulation not supported!")
+        return readers[self.simtype](self.wizard, verbose=self.verbose)
 
+    def _format(self, particles, sightline):
         self.wizard['sightline'] = sightline
         self.wizard['Header'] = self.header
         particles = self.to_unyt(part_data=particles)

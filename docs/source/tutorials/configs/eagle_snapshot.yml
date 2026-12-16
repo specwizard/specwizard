@@ -27,7 +27,7 @@ ionparams:
     fname: null
     ions: [['Hydrogen', 'H I'],['Helium','He II'],['Carbon','C III'],['Carbon','C IV'],['Oxygen','O VI'],['Silicon','Si IV']]
     SFR_properties:
-        modify_particle: True
+        modify_particle: False   # True: treat star-forming gas as set below
         ignore_particle: False
         Temperature [K]: 1.0E+4    # Keep the "+" in the exponent, otherwise YAML reads it as a string.
     atomfile: /path/to/atomic_info.hdf5

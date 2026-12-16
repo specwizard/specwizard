@@ -92,7 +92,7 @@ Save a file such as ``Wizard.yml``:
                 - [Hydrogen, H I]
                 - [Carbon, C IV]
             SFR_properties:
-                modify_particle: true
+                modify_particle: False   # True: treat star-forming gas as set below
                 ignore_particle: false
                 Temperature [K]: 1.0E+4
             atomfile: /path/to/atomic_info.hdf5

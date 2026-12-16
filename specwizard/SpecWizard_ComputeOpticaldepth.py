@@ -115,7 +115,7 @@ class ComputeOpticaldepth:
             for ion in projectionIW.keys():
                 for key in ['Densities', 'Velocities', 'Temperatures', 'MassDensities', 'HydrogenDensities', 'Metallicities']:
                     
-                    temp_array                             = np.zeros_like(extended_vel_kms)
+                    temp_array                             = np.zeros(extended_npix) * getattr(projectionIW[ion][key]['Value'], 'units', 1)
                     temp_array[start_indx:start_indx+npix] = projectionIW[ion][key]['Value'].copy()
                     projectionIW[ion][key]['Value']        = temp_array
 
@@ -127,12 +127,12 @@ class ComputeOpticaldepth:
                 for ion in projectionSimIon.keys():
                     for key in ['Densities', 'Velocities', 'Temperatures','MassDensities', 'HydrogenDensities', 'Metallicities']:
                         
-                        temp_array                             = np.zeros_like(extended_vel_kms)
+                        temp_array                             = np.zeros(extended_npix) * getattr(projectionSimIon[ion][key]['Value'], 'units', 1)
                         temp_array[start_indx:start_indx+npix] = projectionSimIon[ion][key]['Value'].copy()
                         projectionSimIon[ion][key]['Value']    = temp_array
     
             sightparams['vel_kms'] = extended_vel_kms
-            sightparams['sight_kms'] = extended_vel_kms.max()
+            sightparams['sight_kms'] = extended_npix * pixel_kms   # N pixels span N*pixel_kms, not (N-1)*pixel_kms
         
         # Generate spectra
         spectra = self.WrapSpectra(
@@ -185,7 +185,7 @@ class ComputeOpticaldepth:
         if DoSimIons:
             SimIons = np.array(SimIons)
             all_ions = np.array(Ions)[:, 1]
-            intsc = np.in1d(all_ions, SimIons)
+            intsc = np.isin(all_ions, SimIons)
             SimElmsIons = np.array(Ions)[intsc]
             SimElmsIons = [tuple(SimElmsIons[i]) for i in range(len(SimElmsIons))]
             spectra["SimIons"] = self.WrapSpectra(

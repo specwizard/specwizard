@@ -12,6 +12,11 @@ from unyt.dimensions import length, time, mass, temperature
 from unyt import accepts
 #from .SpecWizard_ComputeOpticaldepth import ComputeOpticaldepth as CO
 
+# H I ionisation energy and the corresponding Lyman-limit wavelength, lambda_LL = h c / E_HI.
+# Both the photo-ionisation threshold and the position of the Lyman-limit edge use these values.
+HI_IONISATION_EV = 13.598434                         # [eV]
+LYMAN_LIMIT_AA   = 12398.419843 / HI_IONISATION_EV   # = 911.7535 Angstrom (hc = 12398.42 eV Angstrom)
+
 # convolve(in1, in2, mode='full', method='auto')[source]
 class Lines:
     ''' Methods to compute optical depth as a function of velocity for a single absorber,
@@ -96,12 +101,14 @@ class Lines:
         
         # extent velocity range
         pixel_velocity_kms = np.concatenate((self.v_kms - self.box_kms, self.v_kms, self.v_kms + self.box_kms))
-        tau                     = np.zeros_like(pixel_velocity_kms)
-        densities               = np.zeros_like(pixel_velocity_kms) #* column_densities
-        velocities              = np.zeros_like(pixel_velocity_kms) #* vion_kms
-        temperatures            = np.zeros_like(pixel_velocity_kms) #* Tions.units
-        hydrogen_densities      = np.zeros_like(pixel_velocity_kms) #* hydrogen_number_densities.units
-        Zties                   = np.zeros_like(pixel_velocity_kms) # is metallicities but is conflicting with method input
+        # plain arrays: the sums below are done without units, which are given back afterwards
+        nextended               = len(pixel_velocity_kms)
+        tau                     = np.zeros(nextended)
+        densities               = np.zeros(nextended)
+        velocities              = np.zeros(nextended)
+        temperatures            = np.zeros(nextended)
+        hydrogen_densities      = np.zeros(nextended)
+        Zties                   = np.zeros(nextended) # is metallicities but is conflicting with method input
 
         no_unyt_pixel_velocity_kms = pixel_velocity_kms.in_cgs().value
 
@@ -140,10 +147,12 @@ class Lines:
         Zties                   /= pix_cms
 
         # Give back units 
-        densities               *= d_unit 
-        velocities              *= vion_unit 
-        temperatures            *= T_unit
-        hydrogen_densities      *= h_unit
+        tau                     = tau * unyt.dimensionless
+        densities               = densities * d_unit
+        velocities              = velocities * vion_unit
+        temperatures            = temperatures * T_unit
+        hydrogen_densities      = hydrogen_densities * h_unit
+        Zties                   = Zties * unyt.dimensionless
         nint                    =  self.npix
         
         if periodic:
@@ -314,7 +323,7 @@ class Lines:
     
     
     
-    def sigmaHI(self,hnu_eV=13.6):
+    def sigmaHI(self,hnu_eV=HI_IONISATION_EV):
         ''' Fit from Verner et al ('96) fit to the photo-ionization cross section
         Input: energy of the photon in eV
         Output: photo-ionization cross section in cm^2 '''
@@ -329,10 +338,10 @@ class Lines:
         x      = energy/E0
         sigma  = sigma0 * (x-1)**2 * x**(0.5*P-5.5) * (1.+np.sqrt(x/xa))**(-P)
         if isinstance(sigma, (list, tuple, np.ndarray)):
-            mask        = energy < 13.6
+            mask        = energy < HI_IONISATION_EV
             sigma[mask] = 0
         else:
-            if energy < 13.6:
+            if energy < HI_IONISATION_EV:
                 sigma = 0.0    
         return sigma
 
@@ -357,7 +366,7 @@ class Lines:
         vel     = np.arange(-npix, npix) * pix
         tau     = np.interp(vel, vel_kms, tau_Lymanalpha)
         #hnu_eV  = 13.6 * (1. - vel * 1e5 / constants["c"])
-        hnu_eV  = 13.6 * np.exp(-((vel*1e5)/constants["c"].value))
+        hnu_eV  = HI_IONISATION_EV * np.exp(-((vel*1e5)/constants["c"].value))
         sigma   = self.sigmaHI(hnu_eV=hnu_eV)
         tau_LL  = convolve(tau/sigma_a, sigma, mode='same')
         tau_LL *= pix

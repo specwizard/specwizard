@@ -14,6 +14,207 @@ from .SpecWizard_Elements import Elements
 # physical constants in cgs units
 constants = ReadPhys()
 
+# Ratio gamma = H/h between the radius of compact support H and SWIFT's smoothing
+# length h, for 3D kernels. SWIFT follows Dehnen & Aly (2012): h is twice the kernel's
+# 1D standard deviation, so H = gamma*h (values from SWIFT's src/kernel_hydro.h).
+# SpecWizard projects with the M4 kernel and expects H, so multiplying h by gamma of
+# the cubic spline gives an M4 kernel with the same width (2 sigma = h) as the kernel
+# the run used. (Before this, h was divided by 0.362, the half-width at half-maximum
+# of the M4 kernel, which matches no SWIFT kernel.)
+SWIFT_KERNEL_GAMMA = {
+    'cubic'  : 1.825742,   # Cubic spline (M4)
+    'quartic': 2.018932,   # Quartic spline (M5)
+    'quintic': 2.195775,   # Quintic spline (M6)
+    'c2'     : 1.936492,   # Wendland C2
+    'c4'     : 2.207940,   # Wendland C4
+    'c6'     : 2.449490,   # Wendland C6
+}
+# SpecWizard always projects with M4; matching the width (2 sigma) of the run's kernel
+# means H_M4 = gamma_M4 * h for every SWIFT kernel.
+SWIFT_H_TO_M4_SUPPORT = SWIFT_KERNEL_GAMMA['cubic']
+
+
+def swift_kernel_name(fname):
+    """Return SWIFT's 'Kernel function' attribute from the HydroScheme group, or None."""
+    try:
+        with h5py.File(fname, 'r') as f:
+            name = f['HydroScheme'].attrs['Kernel function']
+    except (OSError, KeyError):
+        return None
+    if isinstance(name, (bytes, np.bytes_)):
+        name = name.decode()
+    if isinstance(name, np.ndarray):
+        name = name.flatten()[0]
+        name = name.decode() if isinstance(name, (bytes, np.bytes_)) else str(name)
+    return str(name)
+
+
+def _plain(x, units=None):
+    """Strip unyt units (converting to `units` first when both carry units)."""
+    if hasattr(x, 'units'):
+        if units is not None and str(units) != 'dimensionless' and str(x.units) != 'dimensionless':
+            x = x.to(units)
+        return np.asarray(x.value)
+    return np.asarray(x)
+
+
+def sightline_particle_mask(positions, support, sightline, xpos, ypos, zpos, los_length, box, periodic=True):
+    """
+    Select the particles whose kernel can reach the sightline.
+
+    positions : (N,3) particle coordinates
+    support   : (N,) radius of compact support H of each particle (same length units)
+    xpos, ypos, zpos, los_length, box : sightline position, length and box size
+
+    A particle is kept when |dx| < H and |dy| < H, and when its z-coordinate lies in
+    [zpos, zpos+los_length). With periodic=True, dx, dy and dz are wrapped into the box,
+    so sightlines near a box face keep the particles on the other side.
+    """
+    units = box.units if hasattr(box, 'units') else None
+    pos   = _plain(positions, units)
+    H     = _plain(support, units)
+    L     = float(_plain(box, units))
+    x0, y0, z0 = (float(_plain(v, units)) for v in (xpos, ypos, zpos))
+    length     = float(_plain(los_length, units))
+
+    dx = pos[:, sightline['x-axis']] - x0
+    dy = pos[:, sightline['y-axis']] - y0
+    dz = pos[:, sightline['z-axis']] - z0
+    if periodic:
+        dx = dx - L * np.round(dx / L)
+        dy = dy - L * np.round(dy / L)
+        dz = np.mod(dz, L)
+
+    return np.where((np.abs(dx) < H) & (np.abs(dy) < H) & (dz >= 0) & (dz < length))[0]
+
+
+def _periodic_interval(lo, hi, L):
+    """An interval to read from disk: [lo, hi] when it lies inside [0, L], else the whole axis."""
+    if lo < 0 or hi > L or hi - lo >= L:
+        return 0., L
+    return lo, hi
+
+
+class ParticleSelection:
+    """
+    Selects the particles of a snapshot that contribute to a sightline. Shared by the snapshot readers, which provide
+      load_region(bounds) : read the region bounds = [(lo, hi), (lo, hi), (lo, hi)] (simulation axes, in the file's
+                            length units) and return (positions, smoothing lengths);
+      support_factor      : radius of compact support / smoothing length.
+
+    By default the particles are read for one sightline at a time. After share_read(sightlines), the snapshot has been
+    read once for all of them: only the particles that contribute to at least one sightline are kept in memory, and
+    read_particles() takes those of the sightline chosen with use_sightline(i).
+    """
+    support_factor = 1.0
+    _union         = None       # indices, in the region read, of the particles kept for all sightlines
+
+    def share_read(self, sightlines):
+        """Read the snapshot once for a list of sightline dictionaries (as made by Build_Input.Sightline)."""
+        header     = self.read_header()
+        lines      = [self.inputfunc.BuildLOS(dict(sightline), header) for sightline in sightlines]
+        masks      = self._select(sightlines, lines, header)
+        self._union = np.unique(np.concatenate(masks))
+        self._masks = [np.searchsorted(self._union, mask) for mask in masks]
+        self._kept  = {}
+        self.inputfunc.keep_attributes = {}         # the attributes of each field are also read only once
+        self.use_sightline(0)
+        if self.verbose:
+            print("Keeping {0} particles for {1} sightlines.".format(len(self._union), len(masks)))
+
+    def use_sightline(self, i):
+        """Choose the sightline that the next read_particles() is for (after share_read)."""
+        self.los_mask = self._masks[i]
+
+    def select_particles(self, sightline, header):
+        """Set los_mask, the particles that contribute to this sightline."""
+        if self._union is None:
+            self.los_mask = self._select([sightline], [self.inputfunc.BuildLOS(sightline, header)], header)[0]
+
+    def take(self, name, read):
+        """The values of a field for the selected particles. read() returns the field for the whole region read."""
+        if self._union is None:
+            return read()[self.los_mask]
+        if name not in self._kept:
+            self._kept[name] = read()[self._union]
+        return self._kept[name][self.los_mask]
+
+    def _select(self, sightlines, lines, header):
+        """
+        Read the region around the sightlines and return the indices of the particles that contribute to each.
+
+        Transverse to a sightline the region extends pad on either side; with several sightlines it is the box that
+        encloses all of their regions. An interval that would cross a box face is replaced by the whole axis, so the
+        read never depends on the reading library wrapping periodic regions. If a particle within pad of a sightline
+        has a support radius larger than pad, its neighbours just outside the region may also reach the sightline:
+        pad is then increased to that radius and the region is read again.
+        """
+        box   = header['BoxSize']['Value'][0]
+        units = box.units if hasattr(box, 'units') else None
+        L     = float(_plain(box, units))
+        lines = [[float(_plain(v, units)) for v in line[1:]] for line in lines]        # x, y, z, length, 3 x separation
+        pad   = lines[0][4]
+        max_iter = 5
+        for iteration in range(max_iter):
+            bounds = [(L, 0.)] * 3
+            for sightline, (x0, y0, z0, length, _) in zip(sightlines, lines):
+                for axis, (lo, hi) in (('x-axis', (x0 - pad, x0 + pad)), ('y-axis', (y0 - pad, y0 + pad)),
+                                       ('z-axis', (z0, z0 + length))):
+                    lo, hi = _periodic_interval(lo, hi, L)
+                    axis   = sightline[axis]
+                    bounds[axis] = (min(lo, bounds[axis][0]), max(hi, bounds[axis][1]))
+            self.load_bounds = bounds
+            positions, smoothing = self.load_region(bounds)
+            pos    = _plain(positions, units)
+            H      = self.support_factor * _plain(smoothing, units)
+            reach  = max(pad, H.max()) if len(H) else pad
+            finder = _SlabFinder(pos, L, sort=len(lines) > 4)
+
+            masks, H_near = [], 0.
+            for sightline, (x0, y0, z0, length, _) in zip(sightlines, lines):
+                near = finder.within(sightline['x-axis'], x0, reach)
+                p, h = pos[near], H[near]
+                dx = p[:, sightline['x-axis']] - x0
+                dy = p[:, sightline['y-axis']] - y0
+                dx -= L * np.round(dx / L)
+                dy -= L * np.round(dy / L)
+                H_near = max(H_near, h[(np.abs(dx) < pad) & (np.abs(dy) < pad)].max(initial=0.))
+                mask = sightline_particle_mask(p, h, sightline, x0, y0, z0, length, L)
+                masks.append(mask if isinstance(near, slice) else np.sort(near[mask]))
+            if H_near <= pad or pad >= 0.5 * L:
+                break
+            if self.verbose:
+                print("Particles near the sightline have support radius up to {0:.4g} > read margin {1:.4g}; "
+                      "reading a larger region.".format(H_near, pad))
+            pad = min(1.05 * H_near, 0.5 * L)
+        else:
+            print("Warning: the region read around the sightline may miss particles with very large "
+                  "smoothing lengths (support radius {0:.4g} > margin {1:.4g}).".format(H_near, pad))
+        return masks
+
+
+class _SlabFinder:
+    """Finds the particles within a distance of a plane. Sorting once per axis pays off for many sightlines."""
+    def __init__(self, pos, L, sort):
+        self.pos, self.L, self.sort = pos, L, sort
+        self.sorted = {}
+
+    def within(self, axis, x0, reach):
+        """Particles with |x - x0| <= reach (periodic) along axis, as indices; or all of them, as a slice."""
+        if not self.sort or 2 * reach >= self.L:
+            return slice(None)
+        if axis not in self.sorted:
+            order = np.argsort(self.pos[:, axis])
+            self.sorted[axis] = (order, self.pos[order, axis])
+        order, x = self.sorted[axis]
+        pieces = []
+        for shift in (-self.L, 0., self.L):
+            lo = np.searchsorted(x, x0 + shift - reach, side='left')
+            hi = np.searchsorted(x, x0 + shift + reach, side='right')
+            pieces.append(order[lo:hi])
+        return np.concatenate(pieces)
+
+
 class InputFunctions:
     
     def __init__(self,fileparams={},header=None, verbose=False):
@@ -27,6 +228,7 @@ class InputFunctions:
         The Wizard dictionary created by SpecWizard_BuildInput
         """ 
         
+        self.keep_attributes = None      # set to a dictionary to read the attributes of each group only once
         self.verbose    = verbose
         self.fileparams = fileparams
         self.fdir       = fileparams["snapshot_params"]["directory"]
@@ -66,6 +268,8 @@ class InputFunctions:
             fname = self.fname
         else:
             fname = alt_fname
+        if self.keep_attributes is not None and (fname, groupname) in self.keep_attributes:
+            return dict(self.keep_attributes[(fname, groupname)])
         hfile = h5py.File(fname, "r")
         group    = hfile[groupname]
         grp_dict = {}
@@ -73,6 +277,8 @@ class InputFunctions:
             grp_dict[k]= group.attrs[k]
 
         hfile.close()
+        if self.keep_attributes is not None:
+            self.keep_attributes[(fname, groupname)] = dict(grp_dict)
         
         return dict(grp_dict)
 
@@ -108,9 +314,10 @@ class InputFunctions:
         """
          Hubble constant at redshift z, in units 1/s
         """
-        Hz  = self.header["Cosmo"]["H0"]
+        H0  = self.header["Cosmo"]["H0"]
         z   = self.header["Cosmo"]["Redshift"]
-        Hz *= np.sqrt(self.header["Cosmo"]["OmegaMatter"] * (1.+z)**3 + self.header["Cosmo"]["OmegaLambda"])
+        # not "H0 *= ...": H0 is a unyt quantity, and an in-place product would overwrite the header's H0
+        Hz  = H0 * np.sqrt(self.header["Cosmo"]["OmegaMatter"] * (1.+z)**3 + self.header["Cosmo"]["OmegaLambda"])
         return Hz
     
     def FormatTxt(self,text):
@@ -350,8 +557,7 @@ class InputFunctions:
 
             col_ions_formated = np.array([self.FormatTxt(col_ion) for col_ion in col_ions])
             req_ions_formated = np.array([self.FormatTxt(ion) for _, ion in userions])
-            # Use in1d 
-            mask_req_in_col = np.in1d(req_ions_formated, col_ions_formated)
+            mask_req_in_col = np.isin(req_ions_formated, col_ions_formated)
             ions_we_have = np.where(mask_req_in_col)[0]
             for elements, ion in np.array(userions)[ions_we_have]:
                 mass_e   =  elements_info[elements]['Weight'] * constants['amu']
@@ -360,7 +566,14 @@ class InputFunctions:
                 ions_indx = np.where(col_ions_formated==ion_formated)[0]
                 ionname   = str(col_ions[ions_indx][0])
                 IonFrac =  read_variable(varname = groupname + '/' + groupdic['IonFractions'] + '/'+ ionname)
-                IonFrac['Value'] = IonFrac['Value'] * (nH/ne)
+                # COLIBRE stores n_ion/n_H; convert to n_ion/n_element. Particles without the element
+                # (ne = 0) get a zero fraction instead of 0*inf = NaN.
+                ratio = np.zeros(len(ne))
+                # nH and ne are both mass density / mass in g, so they carry the same units
+                ne_value, nH_value = np.asarray(getattr(ne, 'value', ne)), np.asarray(getattr(nH, 'value', nH))
+                has_element = ne_value > 0
+                ratio[has_element] = nH_value[has_element] / ne_value[has_element]
+                IonFrac['Value'] = IonFrac['Value'] * ratio
                 
                 IonFracs[ion] = {'Value': IonFrac['Value'],'Info': IonFrac['Info']}
         return IonFracs    
@@ -653,7 +866,7 @@ class InputFunctions:
     
     
     
-class ReadEagle:
+class ReadEagle(ParticleSelection):
 
     
     def __init__(self,fileparams={}, verbose=False):
@@ -762,6 +975,14 @@ class ReadEagle:
         
         return Header
 
+    def load_region(self, bounds):
+        (x0, x1), (y0, y1), (z0, z1) = bounds
+        self.RE_snap = read_eagle.EagleSnapshot(self.fname)
+        self.RE_snap.select_region(x0, x1, y0, y1, z0, z1)
+        # Gadget-style smoothing length is already the radius of compact support
+        return (self.RE_snap.read_dataset(0,'Coordinates') * unyt.Mpc,
+                self.RE_snap.read_dataset(0,'SmoothingLength') * unyt.Mpc)
+
     def read_particles(self):
         """
         Read the all the needed particle properties for the calculation of the spectra. Both for snapshots and line of sight files. 
@@ -778,29 +999,8 @@ class ReadEagle:
             groupname    = groupdic['groupname'].format(sightline['nsight'])
 
         if self.snaptype == 'snapshot':
-            
-            
-            sightline
-            axis_dic,xpos,ypos,zpos,los_length,msl_x3  = self.inputfunc.BuildLOS(sightline,header)
-            sim_xmin,sim_xmax = axis_dic[0]
-            sim_ymin,sim_ymax = axis_dic[1]
-            sim_zmin,sim_zmax = axis_dic[2]
-        
-        
-            self.RE_snap = read_eagle.EagleSnapshot(self.fname)
-            self.RE_snap.select_region(sim_xmin,sim_xmax,sim_ymin,sim_ymax,sim_zmin,sim_zmax)            
-            SmoothingL = self.RE_snap.read_dataset(0,'SmoothingLength') * unyt.Mpc
-            Positions  = self.RE_snap.read_dataset(0,'Coordinates') * unyt.Mpc
+            self.select_particles(sightline, header)
 
-
-            mask_x     =  ((Positions[:,sightline['x-axis']]>(xpos-SmoothingL)) & (Positions[:,sightline['x-axis']]<(xpos+SmoothingL)))
-            mask_y     =  ((Positions[:,sightline['y-axis']]>(ypos-SmoothingL)) & (Positions[:,sightline['y-axis']]<((ypos+SmoothingL))))
-            mask_z     =  ((Positions[:,sightline['z-axis']]>zpos) & (Positions[:,sightline['z-axis']]<((zpos+los_length))))
-
-            self.los_mask = np.where((mask_x) & (mask_y) & (mask_z))[0]
-
-            
-            
         particles = {'Densities'        : self.read_variable(varname = groupname + '/' + groupdic['Densities']),
                      'SmoothingLengths' : self.read_variable(varname = groupname + '/' + groupdic['SmoothingLengths']),
                      'Masses'           : self.read_variable(varname = groupname + '/' + groupdic['Masses']),
@@ -824,9 +1024,12 @@ class ReadEagle:
             fname_urchin = self.fileparams['extra_parameters']['ReadIonFrac']['fname_urchin']
             h1_name    = self.fileparams['extra_parameters']['ReadIonFrac']['HI']
             self.inputfunc = InputFunctions(self.fileparams)
+            snapshot     = self.RE_snap
             self.RE_snap = read_eagle.EagleSnapshot(fname_urchin)
-            self.RE_snap.select_region(sim_xmin,sim_xmax,sim_ymin,sim_ymax,sim_zmin,sim_zmax)
+            (x0, x1), (y0, y1), (z0, z1) = self.load_bounds     # same region as the snapshot, so los_mask applies
+            self.RE_snap.select_region(x0, x1, y0, y1, z0, z1)
             IonFrac = self.read_variable(varname = groupname + '/' + h1_name,alt_fname=fname_urchin)        
+            self.RE_snap = snapshot
             IonFracs["H I"] = {'Value': IonFrac['Value'],'Info': IonFrac['Info']}
             particles['SimulationIonFractions'] = IonFracs
 
@@ -863,7 +1066,7 @@ class ReadEagle:
         
         if self.snaptype =='snapshot':
             varname_frmtd = varname.replace("PartType0/","")
-            values = self.RE_snap.read_dataset(0,varname_frmtd)[self.los_mask]
+            values = self.take((alt_fname, varname), lambda: self.RE_snap.read_dataset(0,varname_frmtd))
             if alt_fname == None:
                 info   = self.inputfunc.read_group(groupname = varname)
             else:
@@ -883,7 +1086,7 @@ class ReadEagle:
 
 
     
-class ReadSwift:
+class ReadSwift(ParticleSelection):
     
     """
     Class that contains functions to read particle data produced by the SWIFT code. it uses the python library swiftsim.io 
@@ -993,6 +1196,30 @@ class ReadSwift:
     
     
     
+    support_factor = SWIFT_H_TO_M4_SUPPORT      # select with the same support radius that the projection uses
+
+    def load_region(self, bounds):
+        swif_mask = sw.mask(self.fname)
+        Sboxsize  = swif_mask.metadata.boxsize[0]
+        oneMpc    = Sboxsize/Sboxsize.value                   # swiftsimio needs the region with its own units
+        swif_mask.constrain_spatial([[lo*oneMpc, hi*oneMpc] for (lo, hi) in bounds])
+        self.SW_snap = sw.load(self.fname, mask=swif_mask)
+        return self.SW_snap.gas.coordinates, self.SW_snap.gas.smoothing_lengths
+
+    def read_and_release(self, *names):
+        """Values of a swiftsimio field, e.g. ('densities',) or ('species_fractions', 'HI'). With a shared read only
+        the particles kept are needed afterwards, so swiftsimio's copy of the whole field is released."""
+        parent = self.SW_snap.gas
+        for name in names[:-1]:
+            parent = getattr(parent, name)
+        values = getattr(parent, names[-1]).value
+        if self._union is not None:
+            try:
+                delattr(parent, names[-1])
+            except AttributeError:
+                pass
+        return values
+
     def read_particles(self):
         """
         Read the all the needed particle properties for the calculation of the spectra. Both for snapshots and line of sight files. 
@@ -1009,40 +1236,8 @@ class ReadSwift:
             groupname    = groupdic['groupname'].format(sightline['nsight'])
 
         if self.snaptype == 'snapshot':
-            
-            
-            sightline
-            axis_dic,xpos,ypos,zpos,los_length,msl_x3  = self.inputfunc.BuildLOS(sightline,header)
-            sim_xmin,sim_xmax = axis_dic[0]
-            sim_ymin,sim_ymax = axis_dic[1]
-            sim_zmin,sim_zmax = axis_dic[2]
-        
-        
-            swif_mask = sw.mask(self.fname)
-            Sboxsize = swif_mask.metadata.boxsize[0]
-            oneMpc =  Sboxsize/Sboxsize.value                   #Since swiftsimIO uses units we have to 
-            load_region = [[sim_xmin.value*oneMpc,sim_xmax.value*oneMpc],[sim_ymin.value*oneMpc,sim_ymax.value*oneMpc],[sim_zmin.value*oneMpc,sim_zmax.value*oneMpc]]
-            swif_mask.constrain_spatial(load_region)
+            self.select_particles(sightline, header)
 
-            self.SW_snap = sw.load(self.fname, mask=swif_mask)
-            SmoothingL = self.SW_snap.gas.smoothing_lengths
-            Positions  = self.SW_snap.gas.coordinates
-
-
-            mask_x     =  ((Positions[:,sightline['x-axis']]>(-SmoothingL+xpos)) & (Positions[:,sightline['x-axis']]<(SmoothingL+xpos)))
-            mask_y     =  ((Positions[:,sightline['y-axis']]>(-SmoothingL+ypos)) & (Positions[:,sightline['y-axis']]<((SmoothingL+ypos))))
-            mask_z     =  ((Positions[:,sightline['z-axis']]>zpos) & (Positions[:,sightline['z-axis']]<((los_length+zpos))))
-
-            self.los_mask = np.where((mask_x) & (mask_y) & (mask_z))[0]
-
-            
-        # print("Reading the following variables: ")
-        # for var in ['Densities', 'SmoothingLengths', 'Masses', 'Positions', 'Velocities', 'Temperatures']:
-        #     print(var, groupdic[var])
-        #     d = self.read_variable(varname = groupname + '/' + groupdic[var])
-        #     print('variable is read')
-                                   
-            
         particles = {'Densities'        : self.read_variable(varname = groupname + '/' + groupdic['Densities']),
                      'SmoothingLengths' : self.read_variable(varname = groupname + '/' + groupdic['SmoothingLengths']),
                      'Masses'           : self.read_variable(varname = groupname + '/' + groupdic['Masses']),
@@ -1061,10 +1256,14 @@ class ReadSwift:
         particles['Metallicities'] = metallicity
         
         
-        FWHM = 0.362
-        particles['SmoothingLengths']["Value"] /= FWHM
+        # SWIFT's h is twice the kernel's 1D standard deviation (Dehnen & Aly 2012).
+        # Convert it to the radius of compact support of an M4 kernel of the same width.
+        particles['SmoothingLengths']["Value"] *= SWIFT_H_TO_M4_SUPPORT
         if self.verbose:
-            print("We divide Swift's smoothing length by {0:1.3f} to convert from FWHM to extent of finite support".format(FWHM))
+            kernel_name = swift_kernel_name(self.fname)
+            print("SWIFT kernel: {0}. Smoothing lengths multiplied by {1:1.6f} to give the "
+                  "M4 radius of compact support with the same width (2 sigma = h)."
+                  .format(kernel_name if kernel_name else 'unknown', SWIFT_H_TO_M4_SUPPORT))
         if (self.simtype == 'swift' and self.readIonFrac):
             field_name= self.fileparams['extra_parameters']['ReadIonFrac']['HI']
             ionfrac = self.read_variable(varname = groupname + '/' + field_name)
@@ -1157,7 +1356,7 @@ class ReadSwift:
                 if varname_frmtd[1] == self.groupdic['ElementAbundance']:
                     success   = True
                     element_format = self.swiftswimio_format(varname = varname_frmtd[2])
-                    values = (getattr(getattr(self.SW_snap.gas,swiftsimio_format),element_format).value)[self.los_mask]
+                    values = self.take(varname, lambda: self.read_and_release(swiftsimio_format, element_format))
                     info_s   = self.inputfunc.read_group(groupname = varname_frmtd[0]+'/'+varname_frmtd[1])
                     
             except:
@@ -1168,17 +1367,17 @@ class ReadSwift:
                     success   = True
                     ion_format = varname_frmtd[2]
                     try:
-                        values = (getattr(getattr(self.SW_snap.gas,swiftsimio_format),ion_format).value)[self.los_mask]
+                        values = self.take(varname, lambda: self.read_and_release(swiftsimio_format, ion_format))
                         info_s   = self.inputfunc.read_group(groupname = varname_frmtd[0]+'/'+varname_frmtd[1])            
                     except: 
-                        values = (getattr(getattr(self.SW_snap.gas,'reduced_species_fractions'),ion_format).value)[self.los_mask]
+                        values = self.take(varname, lambda: self.read_and_release('reduced_species_fractions', ion_format))
                         info_s   = self.inputfunc.read_group(groupname = varname_frmtd[0]+'/ReducedSpeciesFractions')
             except:
                 pass
                 
 
             if not success:
-                values = (getattr(self.SW_snap.gas,swiftsimio_format).value)[self.los_mask]
+                values = self.take(varname, lambda: self.read_and_release(swiftsimio_format))
                 info_s   = self.inputfunc.read_group(groupname = varname)
                 
         info    = {'VarDescription': info_s['Description'] + info_s['Expression for physical CGS units'],
@@ -1212,7 +1411,7 @@ class ReadSwift:
         return varname_formated.lower()
 
     
-class ReadHydrangea:
+class ReadHydrangea(ParticleSelection):
     """
     Class that contains functions to read particle data produced by the hydrangea simulation. it uses the python library to read hydrangea
     https://github.com/SWIFTSIM/swiftsimio
@@ -1307,6 +1506,15 @@ class ReadHydrangea:
 
         return Header
 
+    def load_region(self, bounds):
+        # Hydrangea reads a box given by its centre (anchor) and half side lengths (size).
+        bounds = np.array(bounds, dtype=float)
+        centre = 0.5 * (bounds[:, 0] + bounds[:, 1])
+        half   = 0.5 * (bounds[:, 1] - bounds[:, 0])
+        self.HY_snap = hy.ReadRegion(self.fname, part_type=0, anchor=centre, size=half, shape='box', units='data')
+        # Gadget-style smoothing length is already the radius of compact support
+        return self.HY_snap.read_data("Coordinates"), self.HY_snap.read_data('SmoothingLength')
+
     def read_particles(self):
         
         groupname = self.groupname
@@ -1320,39 +1528,8 @@ class ReadHydrangea:
             
             print("Not supported!")
         if self.snaptype == 'snapshot':
-            
-            axis_dic,xpos,ypos,zpos,los_length,msl_x3  = self.inputfunc.BuildLOS(sightline,header)
-            sim_xmin,sim_xmax = axis_dic[0]
-            sim_ymin,sim_ymax = axis_dic[1]
-            sim_zmin,sim_zmax = axis_dic[2]
-        
-            # To read a region in hydrangea you have to define it as a rectangle, 
-            # and you have to define where it is centered stp and it's  length given
-            # by half of the sides.
-            axis_2lenght = los_length * 0.5            
-            stp = np.array([sim_xmin+msl_x3,sim_ymin+msl_x3,sim_zmin+axis_2lenght])
+            self.select_particles(sightline, header)
 
-            if sightline['z-axis']==0:
-                stp = np.array([sim_xmin+axis_2lenght,sim_ymin+msl_x3,sim_zmin+msl_x3])
-                otp = np.array([axis_2lenght,msl_x3,msl_x3])             
-            elif sightline['z-axis']==1:
-                stp = np.array([sim_xmin+msl_x3,sim_ymin+axis_2lenght,sim_zmin+msl_x3])
-                otp = np.array([msl_x3,axis_2lenght,msl_x3])
-            else:
-                otp = np.array([msl_x3,msl_x3,axis_2lenght])
-                
-            self.HY_snap = hy.ReadRegion(self.fname, part_type=0,anchor=stp,size= otp,shape='box',units='data')
-            SmoothingL   = self.HY_snap.read_data('SmoothingLength') 
-            Positions    = self.HY_snap.read_data("Coordinates")
-
-            mask_x     =  ((Positions[:,sightline['x-axis']]>(xpos-SmoothingL)) & (Positions[:,sightline['x-axis']]<(xpos+SmoothingL)))
-            mask_y     =  ((Positions[:,sightline['y-axis']]>(ypos-SmoothingL)) & (Positions[:,sightline['y-axis']]<((ypos+SmoothingL))))
-            mask_z     =  ((Positions[:,sightline['z-axis']]>zpos) & (Positions[:,sightline['z-axis']]<((zpos+los_length))))
-
-            self.los_mask = np.where((mask_x) & (mask_y) & (mask_z))[0]
-
-            
-            
         particles = {'Densities'        : self.read_variable(varname = groupname + '/' + groupdic['Densities']),
                      'SmoothingLengths' : self.read_variable(varname = groupname + '/' + groupdic['SmoothingLengths']),
                      'Masses'           : self.read_variable(varname = groupname + '/' + groupdic['Masses']),
@@ -1398,7 +1575,7 @@ class ReadHydrangea:
         
         elif self.snaptype == 'snapshot':
             varname_frmtd = varname.replace("PartType0/","")
-            values = self.HY_snap.read_data(varname_frmtd)[self.los_mask]
+            values = self.take(varname, lambda: self.HY_snap.read_data(varname_frmtd))
 
         return {'Value': values, 'Info': info}
 

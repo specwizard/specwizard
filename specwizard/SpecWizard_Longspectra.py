@@ -18,7 +18,7 @@ from .SpecWizard_ProjectData import SightLineProjection
 from .Phys import ReadPhys
 constants = ReadPhys()
 from .SpecWizard_ComputeOpticaldepth import ComputeOpticaldepth
-from .SpecWizard_Lines import Lines
+from .SpecWizard_Lines import Lines, LYMAN_LIMIT_AA
 from .reading_simulations import InputFunctions
 from .h1damping import HIDamping
 
@@ -37,12 +37,58 @@ class LongSpectra:
         self.file_type  = wizard['file_type']['snap_type']
         self.sim_type   = wizard['file_type']['sim_type']
         self.all_contaminants = wizard['longspectra']['all_contaminants']
+        # 'simulation': use ion fractions read from the simulation when a segment has them (falling back to
+        # the ionization tables otherwise); 'tables': always use the ionization tables.
+        self.ion_fractions = wizard['longspectra'].get('ion_fractions', 'simulation')
+        if self.ion_fractions not in ('simulation', 'tables'):
+            raise ValueError("longspectra 'ion_fractions' must be 'simulation' or 'tables', not '{0}'".format(self.ion_fractions))
 
         self.pixkms     = 1
         self.npix       = int((self.lambda_max-self.lambda_min)/self.dlambda)
         self.wavelength =  self.lambda_min + (np.arange(self.npix) * self.dlambda) 
-        self.paper = False
         self.random_los = False
+        # Optional sightlines that replace the automatically chosen one at a given redshift
+        # (see Build_Input.SetLongSpectraParams). Each is used at most once.
+        self.fixed_sightlines = [dict(fs) for fs in wizard['longspectra'].get('fixed_sightlines', []) or []]
+        self._fixed_used      = [False] * len(self.fixed_sightlines)
+
+    @staticmethod
+    def _deep_update(target, overrides):
+        '''Recursively update the nested dictionary target with overrides (in place).'''
+        for key, value in overrides.items():
+            if isinstance(value, dict) and isinstance(target.get(key), dict):
+                LongSpectra._deep_update(target[key], value)
+            else:
+                target[key] = copy.deepcopy(value)
+        return target
+
+    def apply_fixed_sightline(self, wizard, z):
+        '''
+        If a fixed sightline was requested within its tolerance of redshift z, and not used yet,
+        override the Wizard entries of this segment with it. Returns the (possibly updated) wizard.
+        '''
+        for i, fixed in enumerate(self.fixed_sightlines):
+            if self._fixed_used[i]:
+                continue
+            if abs(z - fixed['z']) < fixed.get('dz', self.delta_z):
+                self._fixed_used[i] = True
+                print("Inserting fixed sightline {0} (z = {1}) at z = {2:.4f}".format(i, fixed['z'], z))
+                return self._deep_update(wizard, fixed.get('wizard', {}))
+        return wizard
+
+    def rescale_to_redshift(self, snapshot, particles, z):
+        '''
+        Rescale a segment read at the snapshot redshift to redshift z: set z in the header (shared by the
+        projection, to_physical and Hubble) and recompute the box extent in km/s, Boxkms = L_proper(z) H(z).
+        '''
+        snapshot.header['Cosmo']['Redshift'] = z
+        particles['Header'] = snapshot.header
+        sightinfo = particles['SightInfo']
+        z_axis    = sightinfo['z-axis']
+        box_cgs   = snapshot.to_physical(snapshot.header['BoxSize'])[z_axis].in_cgs()
+        sightinfo['Boxkms']['Value'] = box_cgs.to('km') * snapshot.Hubble()
+        return particles
+
     def vel_from_wv(self,lambda_f,lambda_min,c_kms=1):
         '''
         Calculates velocity [km/s] from wavelength range
@@ -103,10 +149,10 @@ class LongSpectra:
     
         self.contaminant_lambda0s = contaminant_lambda0
     
-    def check_if_ion_contaminates(self,ions_we_want,z=False):
+    def check_if_ion_contaminates(self,ions_we_want,z=None):
         ions2do = []
         cont_lambdas = self.contaminant_lambda0s.copy()
-        if z:
+        if z is not None:
             lambda_mask = np.where( (self.lambda_max >= (cont_lambdas * (1+z))) & (self.lambda_min <= (cont_lambdas * (1+z))))[0]
             cont_lambdas = cont_lambdas[lambda_mask]
 
@@ -162,14 +208,10 @@ class LongSpectra:
             wavelong: new wavelength or Hubble velocity to rebin to.
             waveshort: original wavelength or Hubble velocity grid.
         '''
-        # determine pixel size
-        L    = waveshort.max() #spectrum["L"]
-        npix = len(spectrum) #spectrum["npix"]
-        pix  = L/npix
-        x0   = np.arange(npix) * pix
-        vHubble = waveshort
+        # pixel sizes of the original grid (the last pixel has the width of the one before it)
+        vHubble = np.asarray(waveshort, dtype=float)
         dx = vHubble[1:] -vHubble[0:-1]
-        dx = np.concatenate([dx, [L - x0[-1]]])
+        dx = np.concatenate([dx, [dx[-1]]])
         #
         xR = np.copy(vHubble) + dx  # right side of pixel
 
@@ -178,7 +220,7 @@ class LongSpectra:
 
         # new pixels
         dxnew = wavelong[1:] - wavelong[0:-1]  # size of pixels
-        dxnew = np.concatenate([dxnew, [L - wavelong[-1]]])
+        dxnew = np.concatenate([dxnew, [dxnew[-1]]])
         xnewR = np.copy(wavelong) + dxnew  # right side of pixels
 
         # interpolation function
@@ -267,7 +309,7 @@ class LongSpectra:
         extra_params = self.wizard.get('extra_parameters', {})
         BuildInput.ExtraParams(
             periodic=extra_params.get('periodic', True),
-            kernel=extra_params.get('Kernel', 'Gauss'),
+            kernel=extra_params.get('Kernel', 'Bspline'),
             pixkms=extra_params.get('pixkms', 1),
             veloff=extra_params.get('Veloffset', 0),
             ReadIonFrac=extra_params.get('ReadIonFrac', {
@@ -312,21 +354,25 @@ class LongSpectra:
             if ion not in long_spectra['Ions']:
                 continue
 
-            if ion not in opticaldepth and not ('SimIons' in opticaldepth and ion in opticaldepth['SimIons']):
+            # Take every field (tau and the tau-weighted v, T, Z, densities) from the same projection:
+            # the simulation ion fractions when requested and available, else the ionization tables.
+            has_sim = 'SimIons' in opticaldepth and ion in opticaldepth['SimIons']
+            if self.ion_fractions == 'simulation' and has_sim:
+                od_ion = opticaldepth['SimIons'][ion]
+                print("Long spectrum: using simulation ion fractions for {0} in this segment".format(ion))
+            elif ion in opticaldepth:
+                od_ion = opticaldepth[ion]
+            else:
                 continue
 
-            # Prefer simulation ion fractions whenever present, no self.readout flag for this, just check if they are there and use them if so.
-            if 'SimIons' in opticaldepth and ion in opticaldepth['SimIons']:
-                opticaldepth[ion]['Optical depths'] = opticaldepth['SimIons'][ion]['Optical depths']
-
-            tau         = opticaldepth[ion]['Optical depths']['Value']
-            vel        = opticaldepth[ion]['Velocities']['Value']
-            temp       = opticaldepth[ion]['Temperatures']['Value']
-            metal      = opticaldepth[ion]['Metallicities']['Value']
-            Hdens       = opticaldepth[ion]['HydrogenDensities']['Value']
-            dens        = opticaldepth[ion]['Densities']['Value']
-            lambda0     = opticaldepth[ion]['lambda0']
-            fvalue      = opticaldepth[ion]['f-value']
+            tau         = od_ion['Optical depths']['Value']
+            vel         = od_ion['Velocities']['Value']
+            temp        = od_ion['Temperatures']['Value']
+            metal       = od_ion['Metallicities']['Value']
+            Hdens       = od_ion['HydrogenDensities']['Value']
+            dens        = od_ion['Densities']['Value']
+            lambda0     = od_ion['lambda0']
+            fvalue      = od_ion['f-value']
             #We use the periodic boundaries so we can extend 3 times the spectra, this to avoid problems with sharp edges
             extended_tau = extend_array(tau)
             extended_temp = extend_array(temp)
@@ -352,7 +398,9 @@ class LongSpectra:
 
             line_velstart =   self.vel_from_wv(llinelambda_start,lambda_min,c_kms).value
             line_velend   =   self.vel_from_wv(llinelambda_end,lambda_min,c_kms).value
-            velarr_extended = np.linspace(line_velstart-npix,line_velend+npix,3*npix)
+            # three copies of the sightline: one box before, the box itself, one box after (npix pixels each)
+            dv_pix          = (line_velend - line_velstart) / npix
+            velarr_extended = line_velstart + (np.arange(3*npix) - npix) * dv_pix
 
             rebinned_tau   = self.Rebin(extended_tau,self.velocity_array,velarr_extended)
             rebinned_temp  = self.Rebin(extended_temp,self.velocity_array,velarr_extended)
@@ -413,15 +461,16 @@ class LongSpectra:
             rd.seed(42)
         self.contaminant_lambda0()
 
+        # The ions the user asked for. Which of them are visible depends on z, so this list is kept as it is.
+        requested_ions = list(wizard['ionparams']['Ions'])
+        ions_we_want   = list(wizard['ionparams']['ions-available']) if self.all_contaminants else requested_ions
+
         while z<z_qsr:
             print('Doing z: ',z)
             # We get choose randomly or not, a file and a los that is within dz
-            ions_we_want     = wizard['ionparams']['Ions']
-            if self.all_contaminants:
-                ions_we_want = wizard['ionparams']['ions-available']
-
             ions2do = self.check_if_ion_contaminates(ions_we_want,z)
-            self.wizard['ionparams']['Ions'] = ions2do
+            # Without visible ions the sightline is still set up, to find the redshift of the next one
+            self.wizard['ionparams']['Ions'] = list(ions2do) if ions2do else list(ions_we_want)
  
             los_dict = self.get_file_and_los(z,random=False)
 
@@ -432,34 +481,8 @@ class LongSpectra:
                 continue
         # we adjust the wizard dictionary to have the specifics of the choosen los
             wizard = self.adjust_wizard(los_dict)
-            self.readion = False
-            if self.paper==False:
-                crit = abs(z - 3.017) 
-                
-                if crit <0.045:
-                    self.paper = False
-                    self.readion = True
-                    print("this is happening")
-                    wizard['file_type'] = {'sim_type': 'eagle', 'snap_type': 'snapshot'}
-                    wizard['snapshot_params'] = {'directory': '/cosma7/data/Eagle/dc-syke1/Eagle/ScienceRuns/Planks1/L0050N1504/PE/RECALIBRATED/data/snapshot_012_z003p017/','file': 'snap_012_z003p017.0.hdf5'}
-                    x_pos,y_pos,z_pos = 14.154414,9.485295 ,0 
-                    wizard['sightline']['ProjectionAxes']= ['simx', 'simy', 'simz']
-                    wizard['sightline']['x-axis']= 0
-                    wizard['sightline']['y-axis']= 1
-                    wizard['sightline']['z-axis']= 2
-                    wizard['sightline']['ProjectionStart'] = (x_pos/50.0,y_pos/50.0,0)
-                    wizard['sightline']['x-position'] = x_pos/50.0
-                    wizard['sightline']['y-position'] = y_pos/50.0
-                    wizard['sightline']['z-position'] = 0
-                    wizard['sightline']['ProjectionLength']=1
-                    wizard['sightline']['ProjectionExtend'] = {'extend': False, 'extendfactor': 3}
-                    wizard['extra_parameters'][ 'ReadIonFrac'] = {'ReadIonFrac': True,
-                                                                    'ReadHydrogen': True,
-                                                                    'HI': 'HydrogenOneFraction',
-                                                                    'ReadHelium': False,
-                                                                    'He': '',
-                                                                    'fname_urchin': '/cosma7/data/Eagle/dc-syke1/Urchin/Runs/ScienceRuns/Planck1/L0050N1504/RECAL/data/snapshot_012_z003p017/Combine/urchin_snap_012_z003p017.0.hdf5'}
-
+            # Replace this segment by a user-requested sightline, if one was set for this redshift
+            wizard = self.apply_fixed_sightline(wizard, z)
             snapshot  = ReadData(wizard = wizard)
                 
             # We re-scale relevant parameters for the redshift we want, from where on z_sim = z
@@ -475,10 +498,12 @@ class LongSpectra:
             wizard['z_los']  = {}
             wizard['z_los']['Info'] = 'Scaled redshift to match its correspondant place in the long spectra'
             wizard['z_los']['Value'] = z_sim 
-            coven.append(wizard)
-            redshifts.append(z_sim)
+            if ions2do:
+                coven.append(wizard)
+                redshifts.append(z_sim)
             z += dz_sim
-            
+
+        self.wizard['ionparams']['Ions'] = requested_ions
         return coven,redshifts
 
     def do_long_spectra(self,coven=[]):
@@ -495,10 +520,13 @@ class LongSpectra:
         long_tau       = np.zeros_like(velocity_array,dtype=float)
         self.velocity_array = velocity_array
 
-        wizard = coven[0]
-        ions_we_want     = wizard['ionparams']['Ions']
+        if len(coven) == 0:
+            raise ValueError("No sightlines to build a long spectrum from: check that the requested ions have lines "
+                             "between lambda_min and lambda_max, and that file_dir has files within delta_z.")
+        # all ions that appear in any of the segments, each once and in order
+        ions_we_want     = list(dict.fromkeys(tuple(ion) for wizard in coven for ion in wizard['ionparams']['Ions']))
         if self.all_contaminants:
-            ions_we_want = wizard['ionparams']['ions-available']
+            ions_we_want = coven[0]['ionparams']['ions-available']
 
         ions2do = self.check_if_ion_contaminates(ions_we_want)
         long_spectra   = {}
@@ -528,7 +556,9 @@ class LongSpectra:
             snapshot  = ReadData(wizard = wizard)
             particles = snapshot.read_particles()
 
-            snapshot.header['Cosmo']['Redshift'] = wizard['z_los']['Value'] 
+            # Place this segment at its redshift in the long spectrum: the header (used for the proper
+            # densities, H(z) and the placement) and the Hubble-velocity extent of the box are rescaled.
+            self.rescale_to_redshift(snapshot, particles, wizard['z_los']['Value'])
 
             sightlineprojection  = SightLineProjection(wizard)
             projected_LOS        = sightlineprojection.ProjectData(particles)
@@ -587,45 +617,42 @@ class LongSpectra:
         all_lines =  {}
 
         for (element,ion) in ions2do:
-            if element not in all_lines.keys():
-                all_lines[element] = {}
+            # lines are collected per ion: two ions of one element (e.g. Si III and Si IV) are kept apart
+            all_lines[(element,ion)] = {}
 
             linevals = [[lambda0,lambda0_dic[lambda0]['fvalue']]  for lambda0 in contlambda if lambda0_dic[lambda0]['ion']==ion]
             strongest_l0 = longspectra['Ions'][(element,ion)]["lambda0"]
             strongest_fv = longspectra['Ions'][(element,ion)]["f-value"]
 
-            velocity_start  = self.vel_from_wv(strongest_l0,self.lambda_min,c_kms).value
-            velstart_indx   = self.find_index(velocity_array,velocity_start)
+            tau_strong   = longspectra['Ions'][(element,ion)]['Optical depths']['Value'].value
 
-            last_indx      = np.where(longspectra['Ions'][ (element,ion)]["Optical depths"]['Value'].value>0)[0][-1]
-            len_arr        = last_indx-velstart_indx+1
-            end_indx       = velstart_indx+len_arr
-
-            tau_strong     = (longspectra['Ions'][(element,ion)]['Optical depths']['Value'].value)[velstart_indx:end_indx] / (strongest_l0 * strongest_fv)
-            
             for (lambda0,fvalue) in linevals:
+                # Every line of the ion follows the strongest one, shifted by a fixed velocity c ln(lambda0/strongest)
+                # and scaled by f lambda0. The part shifted beyond the edges of the spectrum is cut off.
+                temp_tau = np.zeros_like(tau_strong)
+                if strongest_fv > 0:                                # 0 if no segment contained this ion
+                    ratio = float(lambda0 / strongest_l0)
+                    scale = ratio * float(fvalue / strongest_fv)
+                    shift = int(np.round(np.log(ratio) * c_kms.value / self.pixkms))
+                    if 0 <= shift < len(tau_strong):
+                        temp_tau[shift:] = tau_strong[:len(tau_strong)-shift] * scale
+                    elif -len(tau_strong) < shift < 0:
+                        temp_tau[:shift] = tau_strong[-shift:] * scale
 
-                scale_tau       = tau_strong * (lambda0*fvalue) 
-                temp_tau        = np.zeros_like(longspectra['Ions'][ (element,ion)]["Optical depths"]['Value'].value)
-                velocity_start  = self.vel_from_wv(lambda0,self.lambda_min,c_kms).value
-                scale_tau,velstart_indx,end_indx = self.velocity_index_check(scale_tau,velocity_start,velocity_array,len_arr)
-                    
-                temp_tau[velstart_indx:end_indx] = scale_tau
-
-                all_lines[element][lambda0] = temp_tau
+                all_lines[(element,ion)][lambda0] = temp_tau
             
  #           if (element,ion) ==('Hydrogen','H I'):
  #              all_lines = self.add_dw_and_lls(all_lines,velocity_array,len_arr)
-            total_tau = np.zeros_like(temp_tau)
-            
-            for line in all_lines[element].keys():
-                total_tau += all_lines[element][line]
+            total_tau = np.zeros_like(longspectra['Ions'][(element,ion)]["Optical depths"]['Value'].value)
 
-            all_lines[element]['total'] = total_tau
+            for line in all_lines[(element,ion)].keys():
+                total_tau += all_lines[(element,ion)][line]
+
+            all_lines[(element,ion)]['total'] = total_tau
             longspectra['Ions'][ (element,ion)]['Contaminants'] = {}
-            cont_ls = list(all_lines[element].keys())
+            cont_ls = list(all_lines[(element,ion)].keys())
             for cont in cont_ls[1:]:
-                longspectra['Ions'][(element,ion)]['Contaminants'][cont] = all_lines[element][cont] * unyt.Dimensionless
+                longspectra['Ions'][(element,ion)]['Contaminants'][cont] = all_lines[(element,ion)][cont] * unyt.Dimensionless
         return_dic = {}
         return_dic["Ions"] = {}
         return_dic["Ions"] = all_lines
@@ -634,7 +661,7 @@ class LongSpectra:
     def velocity_index_check(self,scale_tau,velocity_start,velocity_array,len_arr):
         if velocity_start < 0:
             velstart_indx = 0 
-            offindx       = int(abs(velocity_start))
+            offindx       = int(round(abs(velocity_start) / self.pixkms))   # km/s -> pixels
             scale_tau     = scale_tau[offindx:]
             end_indx      = int(len(scale_tau))
             
@@ -704,7 +731,7 @@ class LongSpectra:
         dw      =  lines.convolvelorentz(hi_phi)
         print("Done!")
 
-        ll_lambda0 = 912
+        ll_lambda0 = LYMAN_LIMIT_AA   # same edge as the photo-ionisation threshold in Lines.sigmaHI
         hi_lls  =  lines.convolveLymanLimit(hi_phi)
         c_kms = constants['c'].to('km/s')
         velocity_start  = self.vel_from_wv(ll_lambda0,1215.6701,c_kms)
@@ -731,7 +758,7 @@ class LongSpectra:
 
         temp_phi = np.zeros_like(tau_h1).copy()
         lines = Lines( v_kms =velocity_array ,box_kms=velocity_array.max())
-        ll_lambda0 = 912
+        ll_lambda0 = LYMAN_LIMIT_AA   # same edge as the photo-ionisation threshold in Lines.sigmaHI
         hi_lls  =  lines.convolveLymanLimit(tau_h1)
         velocity_start  = self.vel_from_wv(ll_lambda0,1215.6701,c_kms)
 
@@ -744,25 +771,29 @@ class LongSpectra:
         return outputs
 
     def rebin_to_spectrograph(self,long_spectra):
-        c_kms = constants['c'].to('km/s')
+        '''
+        Rebin the optical depths of the long spectrum (from do_long_spectra, optionally with contaminants)
+        to the wavelength grid of the spectrograph, self.wavelength (lambda_min, lambda_max, dlambda).
+
+        Returns {'wavelength': self.wavelength,
+                 (element, ion): {'Optical depths': tau, 'Contaminants': {name: tau, ...}}}
+        '''
+        c_kms = constants['c'].to('km/s').value
         velocity_array = self.velocity_array
-        long_spectra = long_spectra["Ions"]
         wavelength_fine_array = self.lambda_min * np.exp(velocity_array/c_kms)
+
+        def plain(x):
+            return np.asarray(getattr(x, 'value', x), dtype=float)
+
         wavelength_tau = {}
-        lines  = list(long_spectra.keys())
-        if "OD" in  long_spectra[lines[0]]:
-            wavelength_tau['lines'] = {}
+        for ion, fields in long_spectra["Ions"].items():
+            wavelength_tau[ion] = {'Optical depths': self.Rebin(plain(fields['Optical depths']['Value']),
+                                                                self.wavelength, wavelength_fine_array)}
+            if 'Contaminants' in fields:
+                wavelength_tau[ion]['Contaminants'] = {
+                    name: self.Rebin(plain(tau), self.wavelength, wavelength_fine_array)
+                    for name, tau in fields['Contaminants'].items()}
 
-            for line in lines:
-                wavelength_tau['lines'][line] = wave_rebin_total = self.Rebin(long_spectra[line]["OD"],self.wavelength,wavelength_fine_array)        
-        else:
-            for element in lines:
-                wavelength_tau[element] = {}
-                wavelength_tau[element]['lines'] = {}
-
-                for line in long_spectra[element].keys():
-                    wavelength_tau[element]['lines'][line] = wave_rebin_total = self.Rebin(long_spectra[element][line],self.wavelength,wavelength_fine_array)        
-
-        wavelength_tau['wavelength'] = self.wavelength      
+        wavelength_tau['wavelength'] = self.wavelength
 
         return wavelength_tau

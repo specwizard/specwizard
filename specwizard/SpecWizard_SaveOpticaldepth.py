@@ -11,6 +11,13 @@ import unyt
 #from SpecWizard_IonizationBalance import IonizationBalance
 #from SpecWizard_ProjectData import SightLineProjection
 
+# Names of the hdf5 groups holding the optical depth-weighted properties of an ion.
+# Short spectra are written to OD_GROUP; OD_GROUP_LEGACY is used by older files and
+# by write_longspectra_to_file. Readers should accept both (OD_GROUP preferred).
+OD_GROUP        = 'Ion optical depth-weighted'
+OD_GROUP_LEGACY = 'optical depth-weighted'
+SIMION_OD_GROUP = 'SimIon optical depth-weighted'
+
     
 class OpticalDepth_IO:
     ''' Methods to write and read files containing spectra and optical depth '''
@@ -22,7 +29,8 @@ class OpticalDepth_IO:
         try:
             self.header     = wizard["Header"]
         except:
-            print("Warning: No header information found in wizard. Output file will be missing header information.")
+            if create:
+                print("Warning: No header information found in wizard. Output file will be missing header information.")
             self.header = None
         
        
@@ -91,16 +99,23 @@ class OpticalDepth_IO:
         # Unyt does not like to read unyt_quantities
         if isinstance(Values, unyt.unyt_quantity):
             Values = unyt.unyt_array(Values)
+        # plain numbers / numpy arrays: wrap as (dimensionless) unyt arrays so write_hdf5 works
+        if not isinstance(Values, unyt.unyt_array):
+            Values = unyt.unyt_array(np.atleast_1d(np.asarray(Values)))
 
         #hfile.create_dataset(varname, data=Values)
         just_varname = varname.split('/')[-1]
-        dir_to_group = varname.replace(just_varname,'')
+        dir_to_group = varname[:len(varname)-len(just_varname)]
         Values.write_hdf5(self.dirname + self.fname,dataset_name=just_varname, group_name=dir_to_group)
         hfile  = h5py.File(self.dirname + self.fname, "a")
         dset   = hfile[varname]
 
         # add attributes
-        Info   = variable['Info']
+        Info   = variable.get('Info', {})
+        if Info is None:
+            Info = {}
+        elif isinstance(Info, str):
+            Info = {'VarDescription': Info}
         for (key, value) in Info.items():
             dset.attrs[key] = value
     
@@ -165,7 +180,7 @@ class OpticalDepth_IO:
         
         #
         nsight       = projections["nsight"]
-        info         = self.wizard['sightline']
+        info         = projections.get('SightInfo', self.wizard['sightline'])
         projection   = projections["Projection"]
         opticaldepth = projections["OpticaldepthWeighted"]
         
@@ -269,7 +284,7 @@ class OpticalDepth_IO:
 
             
             # optical depth-weighted properties
-            group = groupname + '/' + element + '/' + ion + '/Ion optical depth-weighted'
+            group = groupname + '/' + element + '/' + ion + '/' + OD_GROUP
             hfile.require_group(group)
             
            # add attributes
@@ -304,7 +319,7 @@ class OpticalDepth_IO:
             if 'SimIons' in opticaldepth.keys():
                 
                 if transition in opticaldepth['SimIons'].keys():
-                    group = groupname + '/' + element + '/' + ion + '/SimIon optical depth-weighted'
+                    group = groupname + '/' + element + '/' + ion + '/' + SIMION_OD_GROUP
                     hfile.require_group(group)
                     for variable in od_variables:
                         if variable in opticaldepth['SimIons'][transition].keys():
@@ -345,7 +360,7 @@ class OpticalDepth_IO:
         Clean short spectra reader with structure:
 
         result["Header"]
-        result["Data"][element][ion][subgroup][field]
+        result["Data"]["LOS_<nsight>"][element][ion][subgroup][field]
         """
 
         import h5py
@@ -430,9 +445,6 @@ class OpticalDepth_IO:
 
                 
                 result["Data"][los] = data_dict
-
-                # assume one LOS per file
-                break
 
         return result
 
@@ -548,7 +560,7 @@ class OpticalDepth_IO:
 
             
             # optical depth-weighted properties
-            group = groupname + '/' + element + '/' + ion + '/optical depth-weighted'
+            group = groupname + '/' + element + '/' + ion + '/' + OD_GROUP_LEGACY
             hfile.require_group(group)
             
            # add attributes
@@ -593,9 +605,48 @@ class OpticalDepth_IO:
         
         hfile.close()
 
-    def write_fullspectrum_to_file(self, long_spectra,header_dict=None):
+    @staticmethod
+    def _attr_value(value):
+        ''' convert a value to something h5py can store as an attribute; returns (value, units or None) '''
+        units = None
+        if isinstance(value, unyt.unyt_array):
+            units = str(value.units)
+            value = value.value
+        if isinstance(value, np.ndarray) and value.ndim == 0:
+            value = value.item()
+        return value, units
+
+    def _write_fullspectrum_field(self, data, full_path, description):
+        ''' write one field of the full spectrum: a {'Value','Info'} dict, a dict of
+            sub-fields (written as a sub-group, e.g. Contaminants), or a bare array/scalar '''
+        if isinstance(data, dict) and 'Value' in data:
+            info = data.get('Info', {})
+            if isinstance(info, str) or info is None:
+                info = {'VarDescription': info if info is not None else description}
+            self.WriteVariable({'Value': data['Value'], 'Info': info}, full_path)
+        elif isinstance(data, dict):
+            # e.g. 'Contaminants': {lambda0: tau, ..., 'Limit_system': array}
+            for name, subdata in data.items():
+                subname = str(name).replace(" ", "_").replace("/", "_")
+                self._write_fullspectrum_field(subdata, f"{full_path}/{subname}",
+                                               f"{description}: {name}")
+        else:
+            self.WriteVariable({'Value': data,
+                                'Info': {'VarDescription': description}},
+                               full_path)
+
+    def write_fullspectrum_to_file(self, long_spectra, header_dict=None, metadata=None):
         """
-        Save the full long spectrum (from do_long_spectra) to a HDF5 file.
+        Save the full long spectrum (from do_long_spectra / add_contaminants) to a HDF5 file.
+
+        Args:
+            long_spectra (dict): long spectrum dictionary with entries 'velocities', 'wavelengths'
+                and 'Ions'. Ion fields may be {'Value','Info'} dictionaries, bare arrays/scalars,
+                or dictionaries of such fields (e.g. 'Contaminants'), which are written to a sub-group.
+            header_dict (dict, optional): attributes written to the group FullSpectrum/Header.
+            metadata (dict, optional): spectrum metadata (e.g. lambda_min, lambda_max, z_qsr, pixkms)
+                written as attributes of the FullSpectrum group. Entries with these names found in
+                long_spectra itself are written as well; values in metadata take precedence.
         """
 
         hfile = h5py.File(self.dirname + self.fname, "a")
@@ -603,25 +654,43 @@ class OpticalDepth_IO:
         base_group = "FullSpectrum"
         hfile.require_group(base_group)
 
+        # --- metadata attributes ---
+        meta = {}
+        for key in ['lambda_min', 'lambda_max', 'z_qsr', 'pixkms']:
+            if key in long_spectra:
+                meta[key] = long_spectra[key]
+        if metadata is not None:
+            meta.update(metadata)
+        for key, value in meta.items():
+            if value is None:
+                continue
+            value, units = self._attr_value(value)
+            hfile[base_group].attrs[key] = value
+            if units is not None:
+                hfile[base_group].attrs[key + '_units'] = units
+
         # --- Write global grids ---
         self.WriteVariable(
             {'Value': long_spectra['velocities'],
-            'Info': {'Vardescription': 'velocity grid'}},
+            'Info': {'VarDescription': 'velocity grid'}},
             f'{base_group}/Velocities'
         )
 
         self.WriteVariable(
             {'Value': long_spectra['wavelengths'],
-            'Info': {'Vardescription': 'wavelength grid'}},
+            'Info': {'VarDescription': 'wavelength grid'}},
             f'{base_group}/Wavelengths'
         )
 
-        # optional header information for the full spectrum, not yet implemented
+        # optional header information for the full spectrum
         if header_dict is not None:
             header_group = f"{base_group}/Header"
             hfile.require_group(header_group)
             for key, value in header_dict.items():
+                value, units = self._attr_value(value)
                 hfile[header_group].attrs[key] = value
+                if units is not None:
+                    hfile[header_group].attrs[key + '_units'] = units
 
         
         ions_group = f"{base_group}"
@@ -638,18 +707,18 @@ class OpticalDepth_IO:
 
             ion_data = long_spectra['Ions'][transition]
 
-            # --- transition properties ---
+            # --- transition properties (0 if this ion was never filled) ---
             self.WriteVariable(
-                {'Value': ion_data['lambda0'],
-                'Info': {'Vardescription': 'Laboratory wavelength',
+                {'Value': ion_data.get('lambda0', 0),
+                'Info': {'VarDescription': 'Laboratory wavelength',
                         'h-scale-exponent': 0,
                         'aexp-scale-exponent': 0}},
                 f"{ion_group}/lambda0"
             )
 
             self.WriteVariable(
-                {'Value': ion_data['f-value'],
-                'Info': {'Vardescription': 'transition strength',
+                {'Value': ion_data.get('f-value', 0),
+                'Info': {'VarDescription': 'transition strength',
                         'h-scale-exponent': 0,
                         'aexp-scale-exponent': 0}},
                 f"{ion_group}/f-value"
@@ -663,15 +732,7 @@ class OpticalDepth_IO:
 
                 dataset_name = field.replace(" ", "_")
                 full_path = f"{ion_group}/{dataset_name}"
-
-                if isinstance(data, dict) and 'Value' in data:
-                    self.WriteVariable(data, full_path)
-                else:
-                    self.WriteVariable(
-                        {'Value': data,
-                        'Info': {'Vardescription': field}},
-                        full_path
-                    )
+                self._write_fullspectrum_field(data, full_path, field)
 
         hfile.close()
 
@@ -688,6 +749,7 @@ class OpticalDepth_IO:
         with h5py.File(file, "r") as f:
 
             # global values
+            result["Data"]["attributes"] = dict(f[base].attrs)
             result["Data"]["Velocities"] = self.ReadVariable(f"{base}/Velocities")
             result["Data"]["Wavelengths"] = self.ReadVariable(f"{base}/Wavelengths")
 
@@ -710,7 +772,12 @@ class OpticalDepth_IO:
                     for field in f[ion_path].keys():
 
                         try:
-                            ion_dict[field] = self.ReadVariable(f"{ion_path}/{field}")
+                            if isinstance(f[f"{ion_path}/{field}"], h5py.Group):
+                                # e.g. Contaminants
+                                ion_dict[field] = {sub: self.ReadVariable(f"{ion_path}/{field}/{sub}")
+                                                   for sub in f[f"{ion_path}/{field}"].keys()}
+                            else:
+                                ion_dict[field] = self.ReadVariable(f"{ion_path}/{field}")
                         except:
                             continue
 

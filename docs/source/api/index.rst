@@ -14,6 +14,9 @@ The functions and classes most users need, in the order they are used.
 
    Build_Input
    GenerateShortSpectra
+   GenerateManyShortSpectra
+   SaveManyShortSpectra
+   read_sightlines
    LongSpectra
    OpticalDepth_IO
    Analyse_Opticaldepth

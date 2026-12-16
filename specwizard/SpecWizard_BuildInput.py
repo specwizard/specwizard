@@ -206,7 +206,7 @@ class Build_Input:
         
     def SetIonTableParams(self, table_type='specwizard_cloudy', iondir='/cosma7/data/Eagle/SpecWizardCloudytables/HM12/',
                           fname='', ions=[('Hydrogen', 'H I')],
-                          SFR_properties={'modify_particle': True, 'ignore_particle': True, 'Temperature [K]': 1e4},
+                          SFR_properties={'modify_particle': False, 'ignore_particle': True, 'Temperature [K]': 1e4},
                           atomfile='./atom_dat.hdf5'):
         """
         Set the ion to use to calculate the spectra, the ionization tables to use for the calculation of the ion fractions,
@@ -224,8 +224,10 @@ class Build_Input:
                                    (default=[('Hydrogen', 'H I')])
             SFR_properties (dict): If 'modify_particle: True', we will deal with star-forming particles in one of two ways.
                                    If 'ignore_particle = True', will set to zero the IonizationFraction of SFR particles.
-                                   If False, we will set the Temperature of SFR by the indicated temperature value.
-                                   (default={'modify_particle': True, 'ignore_particle': True, 'Temperature [K]': 1e4})
+                                   If False, we will set the Temperature of SFR by the indicated temperature value
+                                   before the ion fractions are computed.
+                                   If 'modify_particle: False', star-forming particles are treated like all other gas.
+                                   (default={'modify_particle': False, 'ignore_particle': True, 'Temperature [K]': 1e4})
             atomfile (str): Path to the atom file. (default='./atom_dat.hdf5')
         """
 
@@ -413,7 +415,8 @@ class Build_Input:
                                        'Veloffset': VelOffset_kms*unyt.km/unyt.s,
                                        'VoigtOff': VoigtOff}
 
-    def SetLongSpectraParams(self, lambda_min=945., lambda_max=8000., dlambda=0.5, z_qsr=3.0, delta_z=0.01, file_dir='',all_contaminants=False):
+    def SetLongSpectraParams(self, lambda_min=945., lambda_max=8000., dlambda=0.5, z_qsr=3.0, delta_z=0.01, file_dir='',all_contaminants=False,
+                             fixed_sightlines=None, ion_fractions='simulation'):
         """
         Set the parameters for the long spectra.
 
@@ -428,6 +431,21 @@ class Build_Input:
                             (default=0.01)
             file_dir (str): Directory in which the simulation files that will constitute the long spectra are.
                             SpecWizard will automatically read them and sort them by redshift. (default='')
+            all_contaminants (bool): Include every available ion as a possible contaminant. (default=False)
+            fixed_sightlines (list of dict): Optional. Sightlines to splice into the long spectrum in place of the
+                            one chosen automatically. Each entry is a dictionary with
+                              'z'      : redshift at which to insert the sightline,
+                              'dz'     : tolerance; the first segment of the long spectrum that starts within
+                                         |z_segment - z| < dz is replaced (each entry is used at most once),
+                              'wizard' : a (nested) dictionary of Wizard entries that override those of the
+                                         automatically chosen sightline, e.g. 'file_type', 'snapshot_params',
+                                         'sightline' and 'extra_parameters'.
+                            (default=None, no sightline is replaced)
+            ion_fractions (str): Ion fractions used to build the long spectrum. 'simulation': use the ion
+                            fractions read from the simulation (e.g. COLIBRE species fractions, or ReadIonFrac)
+                            for the segments that have them, and the ionization tables for the others;
+                            'tables': always use the ionization tables. The optical depth and the
+                            optical-depth weighted properties always come from the same set. (default='simulation')
         """
         # Set longspectra dictionary with user options
         self.specparams['longspectra'] = {'lambda_min': lambda_min,
@@ -436,9 +454,11 @@ class Build_Input:
                                           'z_qsr': z_qsr,
                                           'delta_z': delta_z,
                                           'file_dir': file_dir,
-                                          'all_contaminants': all_contaminants}
+                                          'all_contaminants': all_contaminants,
+                                          'fixed_sightlines': list(fixed_sightlines) if fixed_sightlines else [],
+                                          'ion_fractions': ion_fractions}
 
-    def ExtraParams(self, periodic=True, kernel="Gauss", pixkms=1, veloff=0,
+    def ExtraParams(self, periodic=True, kernel="Bspline", pixkms=1, veloff=0,
                     ReadIonFrac={'ReadIonFrac': False,
                                   'ReadHydrogen': True,
                                   'HI': "NeutralHydrogenAbundance",
@@ -450,7 +470,8 @@ class Build_Input:
 
         Args:
             periodic (bool): Turn on/off periodic boundary condition effects (default=True).
-            Kernel (string): Selection of the SPH kernel for the interpolation in the line projection (default=Bspline).
+            kernel (string): SPH kernel used to project particles onto the sightline: 'Bspline' (cubic spline, M4)
+                             or 'TGauss' (truncated Gaussian). (default='Bspline')
             pixkms (int): Pixel size in km/s.
             veloff (float): Velocity offset. (default=0)
             ReadIonFrac (dict): Dictionary for reading ion fractions. (default={'ReadIonFrac': False,
@@ -573,19 +594,23 @@ class Build_Input:
             file_dir = wizard_yml['LongSpectra']['file_dir']
             all_contaminants = wizard_yml['LongSpectra']['all_contaminants']
 
+            fixed_sightlines = wizard_yml['LongSpectra'].get('fixed_sightlines', None)
+            ion_fractions    = wizard_yml['LongSpectra'].get('ion_fractions', 'simulation')
+
             self.SetLongSpectraParams(lambda_min=lambda_min, lambda_max=lambda_max, dlambda=dlambda, z_qsr=z_qsr,
-                                        delta_z=delta_z, file_dir=file_dir,all_contaminants=all_contaminants)
+                                        delta_z=delta_z, file_dir=file_dir,all_contaminants=all_contaminants,
+                                        fixed_sightlines=fixed_sightlines, ion_fractions=ion_fractions)
         except:
             pass
 
-        # ExtraParams section
-        try:
-            periodic = wizard_yml['extraparams']['periodic']
-            pixelkms = wizard_yml['extraparams']['pixkms']
-            read_ion = wizard_yml['extraparams']['ReadIonFrac']
-            self.ExtraParams(periodic=True, pixkms=pixelkms, ReadIonFrac=read_ion)
-        except:
-            pass
+        # ExtraParams section: every key is optional and falls back to the ExtraParams default
+        extra_yml = wizard_yml.get('extraparams', None) or {}
+        extra_kwargs = {}
+        for yml_key, kwarg in (('periodic', 'periodic'), ('Kernel', 'kernel'), ('pixkms', 'pixkms'),
+                               ('Veloffset', 'veloff'), ('ReadIonFrac', 'ReadIonFrac')):
+            if yml_key in extra_yml:
+                extra_kwargs[kwarg] = extra_yml[yml_key]
+        self.ExtraParams(**extra_kwargs)
         #Read output params
         try:
             out_directory = wizard_yml['Output']['directory']

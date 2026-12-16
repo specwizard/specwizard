@@ -481,8 +481,7 @@ class InputFunctions:
 
             col_ions_formated = np.array([self.FormatTxt(col_ion) for col_ion in col_ions])
             req_ions_formated = np.array([self.FormatTxt(ion) for _, ion in userions])
-            # Use in1d 
-            mask_req_in_col = np.in1d(req_ions_formated, col_ions_formated)
+            mask_req_in_col = np.isin(req_ions_formated, col_ions_formated)
             ions_we_have = np.where(mask_req_in_col)[0]
             for elements, ion in np.array(userions)[ions_we_have]:
                 mass_e   =  elements_info[elements]['Weight'] * constants['amu']

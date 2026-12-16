@@ -29,7 +29,8 @@ class OpticalDepth_IO:
         try:
             self.header     = wizard["Header"]
         except:
-            print("Warning: No header information found in wizard. Output file will be missing header information.")
+            if create:
+                print("Warning: No header information found in wizard. Output file will be missing header information.")
             self.header = None
         
        
@@ -179,7 +180,7 @@ class OpticalDepth_IO:
         
         #
         nsight       = projections["nsight"]
-        info         = self.wizard['sightline']
+        info         = projections.get('SightInfo', self.wizard['sightline'])
         projection   = projections["Projection"]
         opticaldepth = projections["OpticaldepthWeighted"]
         
@@ -359,7 +360,7 @@ class OpticalDepth_IO:
         Clean short spectra reader with structure:
 
         result["Header"]
-        result["Data"][element][ion][subgroup][field]
+        result["Data"]["LOS_<nsight>"][element][ion][subgroup][field]
         """
 
         import h5py
@@ -444,9 +445,6 @@ class OpticalDepth_IO:
 
                 
                 result["Data"][los] = data_dict
-
-                # assume one LOS per file
-                break
 
         return result
 

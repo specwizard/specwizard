@@ -1,0 +1,43 @@
+# Configuration for the tutorial many_sightlines.ipynb (EAGLE snapshot).
+# Replace the file names and the /path/to/... entries with the ones on your system.
+# See the "Configuration file" page of the docs for every option.
+
+file_type:
+    sim_type: eagle
+    snap_type: snapshot
+
+snapshot_params:
+    directory: /path/to/snapshot_012_z003p017
+    file: snap_012_z003p017.0.hdf5
+
+sightline:
+    # Direction, start and length are replaced by those in the list of sightlines.
+    ProjectionAxes: ['simx','simy','simz']
+    ProjectionStart: [0.5,0.5,0]
+    ProjectionLength: 1
+    SightLength: null
+    ProjectionExtend:
+        extend: False
+        extendfactor: 3
+    nsight: 0
+
+ionparams:
+    table_type: specwizard_cloudy
+    iondir: /path/to/ion_tables/HM12/
+    fname: null
+    ions: [['Hydrogen', 'H I'],['Carbon','C IV']]
+    SFR_properties:
+        modify_particle: False
+        ignore_particle: False
+        Temperature [K]: 1.0E+4    # Keep the "+" in the exponent, otherwise YAML reads it as a string.
+    atomfile: /path/to/atomic_info.hdf5
+
+ODParams:
+    VelOffset_kms: 0
+    PecVelEffectsOff: False
+    ThermalEffectsOff: False
+    VoigtOff: True
+
+Output:
+    directory: ./
+    fname: many_sightlines_eagle.hdf5

@@ -11,6 +11,7 @@ configuration file at your own data.
    :maxdepth: 1
 
    short_spectra
+   many_sightlines
    atomic_data
    lyman_limit
    Deuterium-Example

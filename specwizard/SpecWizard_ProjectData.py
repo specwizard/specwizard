@@ -1,3 +1,4 @@
+from functools import lru_cache
 
 import numpy as np
 import scipy.interpolate as interpolate
@@ -15,6 +16,12 @@ from .reading_simulations import InputFunctions
 from .Phys import ReadPhys
 constants = ReadPhys()
 
+@lru_cache(maxsize=None)
+def column_table(kernelfunction):
+    """Table of the column through a kernel. It is always the same, so it is computed only once."""
+    return ColumnTable(kernelfunction()).Column()
+
+
 class SightLineProjection:
     
     ''' Interpolate particle properties to a sight line, using SPH kernel interpolation '''
@@ -31,13 +38,13 @@ class SightLineProjection:
                 print("Kernel 'Gauss' is not a valid kernel name; using 'Bspline'. Use 'TGauss' for the truncated Gaussian.")
             kernel = "Bspline"
         if kernel == "Bspline":
-            columntable      = ColumnTable(Bspline())
+            kernelfunction   = Bspline
         elif kernel == "TGauss":
-            columntable      = ColumnTable(TGauss())
+            kernelfunction   = TGauss
         else:
             raise ValueError("'{0}' is not a valid kernel. The valid kernels are: Bspline, TGauss".format(kernel))
         self.kernelname       = kernel
-        self.kernelprojection = columntable.Column()
+        self.kernelprojection = column_table(kernelfunction)
         
         
         #set periodic
@@ -142,9 +149,12 @@ class SightLineProjection:
 
         #shift_in_z is 
         shift_in_z   = zproj 
-        int_zmins    = ((particles['Positions']['Value'][:,2].value - h -shift_in_z) / pix).astype(int) - 1
         zcents       = particles['Positions']['Value'][:,2].value - shift_in_z
-        int_zmaxs    = ((particles['Positions']['Value'][:,2].value + h - shift_in_z) / pix).astype(int) + 1
+        if self.periodic:
+            # nearest image to the middle of the sightline, so that it may cross a box face
+            zcents   = self.PeriodicDist(zcents - 0.5*sight, box) + 0.5*sight
+        int_zmins    = ((zcents - h) / pix).astype(int) - 1
+        int_zmaxs    = ((zcents + h) / pix).astype(int) + 1
 
 
         dens_unyts  = particles['Densities']["Value"].units

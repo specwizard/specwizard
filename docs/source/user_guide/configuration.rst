@@ -87,6 +87,8 @@ Example:
 
 ``nsight``: it will be used if we use the saving routine to label the line of sight e,g ``nsight=4``-> LOS_4
 
+To compute many sightlines through the same snapshot, use a list of sightlines instead: see :doc:`../tutorials/many_sightlines`.
+
 In case of using a LOS file. The only necessary parameter is ``nsight``. Which will provide the number of LOS that will be read from the LOS file. And will obtain the rest of parameters from the file.
 
 
